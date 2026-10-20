@@ -611,7 +611,7 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
       final shown = cleanForDisplay(text);
       entry.text = shown;
       if (result.stop == LlmStop.aborted) entry.text = shown.isEmpty ? '(остановлено)' : '$shown …';
-      if (result.stop == LlmStop.maxTokens) entry.text = '$shown …';
+      if (result.stop == LlmStop.maxTokens || result.stop == LlmStop.contextFull) entry.text = '$shown …';
     }
     if (text.isNotEmpty) {
       _history
