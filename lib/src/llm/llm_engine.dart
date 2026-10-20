@@ -305,6 +305,7 @@ class LlmEngine {
 
   void dispose() {
     _toWorker?.send({'cmd': 'exit'});
+    _isolate?.kill(priority: Isolate.beforeNextEvent);
     _isolate = null;
     _fromWorker.close();
   }

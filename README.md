@@ -45,7 +45,7 @@
 
 ## Сборка
 
-Сборка идёт в GitHub Actions при каждом пуше в `main` (`.github/workflows/build.yml`): готовый APK появляется в Releases. Голос Piper можно сменить, запустив workflow вручную (**Actions → Сборка APK → Run workflow**, поле «Голос»: `irina`, `dmitri`, `denis`, `ruslan`).
+Сборка идёт в GitHub Actions при каждом пуше в `main` (`.github/workflows/build.yml`): готовый APK появляется в Releases. После сборки APK автоматически запускается в Android-эмуляторе: приложение синтезирует фразу голосом Piper, распознаёт её GigaAM, загружает маленькую тестовую модель и отвечает. Итог («Проверка в эмуляторе: пройдена») пишется в описание релиза, а журнал и снимок экрана прикладываются к нему (`smoke-report.zip`, `smoke-screen.png`). Голос Piper можно сменить, запустив workflow вручную (**Actions → Сборка APK → Run workflow**, поле «Голос»: `irina`, `dmitri`, `denis`, `ruslan`).
 
 Локально (Linux/macOS, нужны Flutter, Android SDK, JDK 17):
 

@@ -51,6 +51,10 @@ void main() {
     expect(cleanForSpeech('- пункт один\n- пункт два'), 'пункт один пункт два');
   });
 
+  test('cleanForDisplay removes bold and headings', () {
+    expect(cleanForDisplay('## Итог\n**Да**, это так.'), 'Итог\nДа, это так.');
+  });
+
   test('Russian time and date', () {
     expect(timeInWords(DateTime(2026, 10, 20, 14, 5)), 'Сейчас четырнадцать часов пять минут.');
     expect(timeInWords(DateTime(2026, 10, 20, 21, 1)), 'Сейчас двадцать один час одна минута.');

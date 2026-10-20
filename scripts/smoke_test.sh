@@ -25,9 +25,10 @@ adb shell mkdir -p "$DIR"
 adb push "$MODEL" "$DIR/tiny.gguf"
 
 adb logcat -c
+# adb shell joins arguments into one command line: quote values for the device shell.
 adb shell am start -W -n "$PKG/.MainActivity" -a android.intent.action.MAIN \
-  --es smoke_model "file://$DIR/tiny.gguf" \
-  --es smoke_question "Once upon a time" | tee "$OUT/start.txt"
+  --es smoke_model "'file://$DIR/tiny.gguf'" \
+  --es smoke_question "'Once upon a time'" | tee "$OUT/start.txt"
 
 status=timeout
 for i in $(seq 1 120); do

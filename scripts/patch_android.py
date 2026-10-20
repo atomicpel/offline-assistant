@@ -5,9 +5,18 @@
 The Gradle file itself is not committed so that it always matches the Flutter
 version used for the build; this script fails loudly if the template changes.
 """
+import os
 import pathlib
 import re
 import sys
+
+import shutil
+
+# App icon (android/icon/mipmap-*/ic_launcher.png -> generated res folders)
+for icon in sorted(pathlib.Path("android/icon").glob("mipmap-*/ic_launcher.png")):
+    target = pathlib.Path("android/app/src/main/res") / icon.parent.name / icon.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(icon, target)
 
 path = pathlib.Path("android/app/build.gradle.kts")
 text = path.read_text(encoding="utf-8")
@@ -26,6 +35,14 @@ def replace(pattern: str, repl: str, what: str) -> None:
 
 replace(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 26", "minSdk = flutter.minSdkVersion")
 
+# Compiler cache for llama.cpp when available (used in CI)
+ccache = shutil.which("ccache")
+CCACHE_ARGS = (
+    f'\n                    "-DCMAKE_C_COMPILER_LAUNCHER={ccache}",'
+    f'\n                    "-DCMAKE_CXX_COMPILER_LAUNCHER={ccache}",'
+    if ccache else ""
+)
+
 replace(
     r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
     'signingConfig = if (System.getenv("RELEASE_KEYSTORE") != null) '
@@ -38,7 +55,7 @@ replace(
     r"""\1
         ndk {
             abiFilters.clear()
-            abiFilters.add("arm64-v8a")
+            abiFilters.add("@ABI@")
         }
         externalNativeBuild {
             cmake {
@@ -46,12 +63,19 @@ replace(
                 arguments += listOf(
                     "-DANDROID_STL=c++_shared",
                     "-DCMAKE_BUILD_TYPE=Release",
-                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",@CCACHE@
                 )
             }
         }""",
     "defaultConfig {",
 )
+text = text.replace("@CCACHE@", CCACHE_ARGS)
+
+# ABI to build: arm64-v8a for phones (default), x86_64 for the CI emulator test.
+ABI = os.environ.get("TARGET_ABI", "arm64-v8a")
+if ABI not in ("arm64-v8a", "x86_64"):
+    sys.exit(f"patch_android: unsupported TARGET_ABI {ABI}")
+text = text.replace("@ABI@", ABI)
 
 replace(
     r"(\nandroid\s*\{)",
@@ -92,8 +116,8 @@ replace(
 
 path.write_text(text, encoding="utf-8")
 
-# Keep our arm64-only ABI filter (otherwise the Flutter Gradle plugin resets it
-# and llama.cpp would also be compiled for armv7 and x86_64).
+# Keep our single-ABI filter (otherwise the Flutter Gradle plugin resets it
+# and llama.cpp would be compiled for every ABI).
 props = pathlib.Path("android/gradle.properties")
 props_text = props.read_text(encoding="utf-8") if props.exists() else ""
 if "disable-abi-filtering" not in props_text:

@@ -22,11 +22,23 @@ env:
 
 jobs:
   build:
+    # arm64: APK for the phone (published as a release).
+    # x86_64: the same app for the Android emulator self-test only.
+    name: Сборка (${{ matrix.abi }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            platform: android-arm64
+          - abi: x86_64
+            platform: android-x64
     env:
       VOICE: ${{ github.event.inputs.voice || 'irina' }}
       MODEL_CACHE: ${{ github.workspace }}/.model-cache
+      TARGET_ABI: ${{ matrix.abi }}
 
     steps:
       - uses: actions/checkout@v4
@@ -60,6 +72,30 @@ jobs:
       - name: Модели речи (GigaAM, Silero VAD, Piper)
         run: bash scripts/prepare_models.sh "$VOICE"
 
+      - name: ccache для llama.cpp
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ccache > /dev/null
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=1" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=2G" >> "$GITHUB_ENV"
+
+      - name: Кэш компиляции
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.abi }}-${{ hashFiles('LLAMA_CPP_VERSION') }}-${{ github.run_number }}
+          restore-keys: ccache-${{ matrix.abi }}-${{ hashFiles('LLAMA_CPP_VERSION') }}-
+
+      - name: Кэш Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ matrix.abi }}-${{ hashFiles('pubspec.yaml') }}-${{ github.run_number }}
+          restore-keys: gradle-${{ matrix.abi }}-
+
       - name: Платформенные файлы Flutter
         run: |
           flutter create --org ru.atomicpel --project-name offline_assistant --platforms android .
@@ -85,18 +121,19 @@ jobs:
           set -o pipefail
           export RELEASE_KEYSTORE="$GITHUB_WORKSPACE/android/keystore/release.jks"
           export RELEASE_KEYSTORE_PASSWORD="$(cat android/keystore/password.txt)"
-          flutter build apk --release --target-platform android-arm64 --build-number "${{ github.run_number }}" 2>&1 | tee report/build.txt
+          flutter build apk --release --target-platform ${{ matrix.platform }} --build-number "${{ github.run_number }}" 2>&1 | tee report/build.txt
+          ccache -s | tee report/ccache.txt || true
 
       - name: Проверка APK
         run: |
           APK=build/app/outputs/flutter-apk/app-release.apk
           ls -la "$APK"
-          unzip -l "$APK" | tee report/apk-contents.txt | grep -E 'lib/arm64-v8a/|assets/models/(manifest|asr|tts/voice)' | awk '{print $1, $4}'
-          for lib in libllm_bridge.so libllama.so libllama-common.so libggml.so libggml-base.so libc++_shared.so libsherpa-onnx-c-api.so libonnxruntime.so; do
-            unzip -l "$APK" | grep -q "lib/arm64-v8a/$lib" || { echo "Нет $lib в APK"; exit 1; }
+          unzip -l "$APK" | tee report/apk-contents.txt | grep -E "lib/$TARGET_ABI/|assets/models/(manifest|asr|tts/voice)" | awk '{print $1, $4}'
+          for lib in libllm_bridge.so libllama.so libllama-common.so libggml.so libggml-base.so libc++_shared.so libsherpa-onnx-c-api.so libonnxruntime.so libflutter.so libapp.so; do
+            unzip -l "$APK" | grep -q "lib/$TARGET_ABI/$lib" || { echo "Нет $lib в APK"; exit 1; }
           done
-          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libggml-cpu-' || { echo "Нет модулей libggml-cpu-*"; exit 1; }
-          cp "$APK" offline-assistant.apk
+          unzip -l "$APK" | grep -q "lib/$TARGET_ABI/libggml-cpu-" || { echo "Нет модулей libggml-cpu-*"; exit 1; }
+          cp "$APK" "offline-assistant-$TARGET_ABI.apk"
 
       - name: Отчёт о сборке
         if: always()
@@ -104,20 +141,21 @@ jobs:
           mkdir -p report
           tail -n 400 report/build.txt > report/build-tail.txt 2>/dev/null || true
           rm -f report/build.txt
-          (cd report && zip -q ../build-report.zip ./*) || true
+          (cd report && zip -q "../build-report-$TARGET_ABI.zip" ./*) || true
 
       - uses: actions/upload-artifact@v4
         with:
-          name: offline-assistant-apk
-          path: offline-assistant.apk
-          retention-days: 30
+          name: apk-${{ matrix.abi }}
+          path: offline-assistant-${{ matrix.abi }}.apk
+          retention-days: 14
 
       - name: Релиз
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && matrix.abi == 'arm64-v8a'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$RELEASE_TAG" offline-assistant.apk build-report.zip \
+          cp offline-assistant-arm64-v8a.apk offline-assistant.apk
+          gh release create "$RELEASE_TAG" offline-assistant.apk build-report-arm64-v8a.zip \
             --title "Ассистент, сборка ${{ github.run_number }}" \
             --notes "Коммит ${GITHUB_SHA::7}. Голос: $VOICE. Установите offline-assistant.apk на телефон (arm64). Проверка в эмуляторе: выполняется…" \
             --latest
@@ -132,7 +170,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: offline-assistant-apk
+          name: apk-x86_64
 
       - name: Маленькая тестовая модель
         run: |
@@ -149,22 +187,22 @@ jobs:
       - name: Запуск в эмуляторе
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 30
+          api-level: 34
           arch: x86_64
           target: google_apis
           ram-size: 6144M
           disk-size: 6000M
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
-          script: bash scripts/smoke_test.sh offline-assistant.apk tiny.gguf smoke
+          script: bash scripts/smoke_test.sh offline-assistant-x86_64.apk tiny.gguf smoke
 
       - name: Результаты в релиз
         if: always() && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          (cd smoke 2>/dev/null && zip -q ../smoke-report.zip ./*) || echo "no smoke output" > smoke-report.txt
+          (cd smoke 2>/dev/null && zip -q ../smoke-report.zip ./*) || true
           [ -f smoke-report.zip ] && gh release upload "$RELEASE_TAG" smoke-report.zip --clobber
           [ -f smoke/screen.png ] && cp smoke/screen.png smoke-screen.png && gh release upload "$RELEASE_TAG" smoke-screen.png --clobber
-          if grep -q 'SMOKE: answer' smoke/app-log.txt 2>/dev/null; then MSG="пройдена"; else MSG="не пройдена (см. smoke-report.zip)"; fi
+          if grep -q 'SMOKE: answer' smoke/app-log.txt 2>/dev/null && ! grep -q 'SMOKE: error' smoke/app-log.txt; then MSG="пройдена"; else MSG="не пройдена (см. smoke-report.zip)"; fi
           gh release edit "$RELEASE_TAG" --notes "Коммит ${GITHUB_SHA::7}. Установите offline-assistant.apk на телефон (arm64). Проверка в эмуляторе: $MSG."

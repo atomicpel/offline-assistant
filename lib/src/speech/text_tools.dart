@@ -128,8 +128,11 @@ String cleanForSpeech(String text) {
   return s;
 }
 
-/// Removes model markup from the text shown on screen / kept in history.
-String cleanForHistory(String text) => text.trim();
+final _bold = RegExp(r'\*\*|__');
+final _heading = RegExp(r'^#{1,6}\s+', multiLine: true);
+
+/// Removes the most common Markdown from the text shown on screen.
+String cleanForDisplay(String text) => text.replaceAll(_bold, '').replaceAll(_heading, '');
 
 // ---------------------------------------------------------------------------
 // Russian numbers for time and date answers

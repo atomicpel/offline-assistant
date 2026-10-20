@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -570,7 +569,7 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
               final visible = think.add(piece);
               if (visible.isNotEmpty) {
                 answer.write(visible);
-                entry.text = answer.toString().trimLeft();
+                entry.text = cleanForDisplay(answer.toString().trimLeft());
                 if (state == AssistantState.thinking && turn == _turn) {
                   state = speak ? AssistantState.speaking : AssistantState.thinking;
                   status = speak ? 'Отвечаю…' : 'Пишу ответ…';
@@ -609,9 +608,10 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
       entry.text = text.isEmpty ? 'Ошибка: $err' : text;
       logMsg('Ошибка ответа: $err');
     } else {
-      entry.text = text;
-      if (result.stop == LlmStop.aborted) entry.text = text.isEmpty ? '(остановлено)' : '$text …';
-      if (result.stop == LlmStop.maxTokens) entry.text = '$text …';
+      final shown = cleanForDisplay(text);
+      entry.text = shown;
+      if (result.stop == LlmStop.aborted) entry.text = shown.isEmpty ? '(остановлено)' : '$shown …';
+      if (result.stop == LlmStop.maxTokens) entry.text = '$shown …';
     }
     if (text.isNotEmpty) {
       _history
