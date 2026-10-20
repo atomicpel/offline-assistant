@@ -7,7 +7,7 @@ import 'package:sherpa_onnx/sherpa_onnx.dart' as so;
 /// Events from the recognizer.
 sealed class SttEvent {}
 
-/// Voice activity detector heard speech for the first time in this session.
+/// Voice activity detector started hearing speech (sent on each start).
 class SttSpeechStarted extends SttEvent {}
 
 /// A finished phrase (VAD saw speech followed by silence). Text may be empty.
@@ -185,10 +185,9 @@ void _sttWorker(List<Object> args) {
           while (pending.length - offset >= window) {
             v.acceptWaveform(Float32List.fromList(pending.sublist(offset, offset + window)));
             offset += window;
-            if (!speechStarted && v.isDetected()) {
-              speechStarted = true;
-              toMain.send({'type': 'speech'});
-            }
+            final detected = v.isDetected();
+            if (detected && !speechStarted) toMain.send({'type': 'speech'});
+            speechStarted = detected;
             drainSegments();
           }
           if (offset > 0) pending.removeRange(0, offset);

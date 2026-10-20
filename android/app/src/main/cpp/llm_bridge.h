@@ -17,6 +17,9 @@ extern "C" {
 // Returns the number of registered backend devices.
 int32_t llmb_init(const char * backend_dir);
 
+// Backend devices and CPU features detected by llama.cpp (call llmb_init first).
+const char * llmb_system_info(void);
+
 // Loads a model. If fd >= 0 the model is read from that file descriptor
 // (ownership is transferred), otherwise from `path`.
 // Returns NULL on failure, see llmb_last_error().

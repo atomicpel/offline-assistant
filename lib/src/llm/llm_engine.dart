@@ -29,6 +29,7 @@ typedef _VoidOfHandleD = void Function(Pointer<Void>);
 class _Bindings {
   _Bindings(DynamicLibrary lib)
       : init = lib.lookupFunction<_InitC, _InitD>('llmb_init'),
+        systemInfo = lib.lookupFunction<_ErrorC, _ErrorC>('llmb_system_info'),
         load = lib.lookupFunction<_LoadC, _LoadD>('llmb_load'),
         loadProgress = lib.lookupFunction<_ProgressC, _ProgressD>('llmb_load_progress'),
         lastError = lib.lookupFunction<_ErrorC, _ErrorC>('llmb_last_error'),
@@ -44,6 +45,7 @@ class _Bindings {
   static _Bindings open() => _Bindings(DynamicLibrary.open('libllm_bridge.so'));
 
   final _InitD init;
+  final _ErrorC systemInfo;
   final _LoadD load;
   final _ProgressD loadProgress;
   final _ErrorC lastError;
@@ -123,6 +125,7 @@ class LlmEngine {
   final ReceivePort _fromWorker = ReceivePort();
   Completer<void>? _ready;
   Completer<String>? _loading;
+  Completer<String>? _probe;
   StreamController<LlmEvent>? _active;
   int _requestId = 0;
   int _activeId = -1;
@@ -168,6 +171,10 @@ class LlmEngine {
     }
     final m = msg as Map;
     switch (m['type']) {
+      case 'probe':
+        final p = _probe;
+        _probe = null;
+        p?.complete(m['info'] as String);
       case 'loaded':
         _handle = m['handle'] as int;
         _info = m['info'] as String;
@@ -198,6 +205,9 @@ class LlmEngine {
         final c = _loading;
         _loading = null;
         c?.completeError(err);
+        final p = _probe;
+        _probe = null;
+        p?.completeError(err);
         final a = _active;
         _active = null;
         a?.add(LlmDone(LlmStop.error, err.message, -1));
@@ -212,6 +222,17 @@ class LlmEngine {
         4 => LlmStop.aborted,
         _ => LlmStop.error,
       };
+
+  /// Loads the llama.cpp CPU backends and describes them (devices, CPU features).
+  Future<String> probe(String backendDir) async {
+    await _ensureStarted();
+    final existing = _probe;
+    if (existing != null) return existing.future;
+    final c = Completer<String>();
+    _probe = c;
+    _toWorker!.send({'cmd': 'probe', 'backendDir': backendDir});
+    return c.future;
+  }
 
   /// Loads a model from an open file descriptor (or a path). Returns the model description.
   Future<String> load({
@@ -299,7 +320,6 @@ void _llmWorker(SendPort toMain) {
 
   _Bindings? b;
   Pointer<Void> handle = nullptr;
-  bool initialized = false;
 
   void freeModel() {
     if (handle != nullptr) {
@@ -318,22 +338,24 @@ void _llmWorker(SendPort toMain) {
     }
     final lib = b!;
 
+    int ensureInit(String backendDir) {
+      final dir = backendDir.toNativeUtf8();
+      final devices = lib.init(dir);
+      malloc.free(dir);
+      return devices; // llmb_init does the real work only once
+    }
+
     switch (m['cmd']) {
+      case 'probe':
+        ensureInit(m['backendDir'] as String);
+        toMain.send({'type': 'probe', 'info': _str(lib.systemInfo())});
+
       case 'load':
         freeModel();
-        if (!initialized) {
-          final dir = (m['backendDir'] as String).toNativeUtf8();
-          final devices = lib.init(dir);
-          calloc.free(dir);
-          initialized = true;
-          if (devices == 0) {
-            toMain.send({'type': 'loadError', 'error': 'Не найдены модули ggml-cpu (устройств: 0)'});
-            return;
-          }
-        }
+        ensureInit(m['backendDir'] as String); // llmb_load reports a missing backend itself
         final path = (m['path'] as String).toNativeUtf8();
         handle = lib.load(path, m['fd'] as int, m['ctx'] as int, m['threads'] as int);
-        calloc.free(path);
+        malloc.free(path);
         if (handle == nullptr) {
           toMain.send({'type': 'loadError', 'error': _str(lib.lastError())});
         } else {
@@ -370,8 +392,8 @@ void _llmWorker(SendPort toMain) {
           m['thinking'] as bool,
         );
         for (var i = 0; i < n; i++) {
-          calloc.free(rp[i]);
-          calloc.free(cp[i]);
+          malloc.free(rp[i]);
+          malloc.free(cp[i]);
         }
         calloc.free(rp);
         calloc.free(cp);

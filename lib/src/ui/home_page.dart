@@ -81,7 +81,7 @@ class _HomePageState extends State<HomePage> {
               IconButton(
                 tooltip: 'Настройки',
                 icon: const Icon(Icons.tune),
-                onPressed: _openSettings,
+                onPressed: a.settingsLoaded ? _openSettings : null,
               ),
             ],
           ),

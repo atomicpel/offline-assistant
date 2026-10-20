@@ -9,6 +9,7 @@ import 'app_log.dart';
 import 'llm/llm_engine.dart';
 import 'native_api.dart';
 import 'settings.dart';
+import 'smoke_test.dart';
 import 'speech/speech_output.dart';
 import 'speech/stt_engine.dart';
 import 'speech/text_tools.dart';
@@ -100,8 +101,7 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     logMsg('Устройство: ${device['device']}, Android API ${device['sdk']}, '
         'ядер ${device['cpus']}, ОЗУ ${device['totalRamMb']} МБ (свободно ${device['availRamMb']} МБ)');
 
-    speech.useSystemVoice = settings.voice == 'system';
-    speech.rate = settings.speechRate;
+    _configureSpeech();
     WidgetsBinding.instance.addObserver(this);
     native.events.listen(_onNativeEvent);
     native.audio.listen(_onAudio);
@@ -109,6 +109,8 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     micGranted = await native.hasMicPermission();
     status = 'Подготовка моделей речи…';
     notifyListeners();
+
+    unawaited(_logBackends());
 
     // A model chosen earlier starts loading right away, in parallel with the rest.
     if (settings.modelUri != null) unawaited(loadModel());
@@ -131,7 +133,20 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
 
     final trigger = await native.takeTrigger();
-    if (trigger != null) _onTrigger(trigger);
+    if (trigger == null) return;
+    if (trigger['type'] == 'smoke') {
+      unawaited(runSmokeTest(this, trigger));
+    } else {
+      _onTrigger(trigger);
+    }
+  }
+
+  Future<void> _logBackends() async {
+    try {
+      logMsg('llama.cpp: ${await llm.probe(device['nativeLibDir'] as String)}');
+    } catch (e) {
+      logMsg('llama.cpp: ${_message(e)}');
+    }
   }
 
   Future<void> _initStt(String dir) async {
@@ -161,9 +176,17 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     systemTtsReady = ok;
     logMsg(ok ? 'Системный синтезатор: $message' : message);
     if (!ok && settings.voice == 'system') {
-      ttsError = message;
+      ttsError = '$message. Пока используется встроенный голос.';
     }
+    _configureSpeech();
     notifyListeners();
+  }
+
+  /// System voice only if it initialized; otherwise the built-in Piper voice.
+  void _configureSpeech() {
+    speech
+      ..useSystemVoice = settings.voice == 'system' && systemTtsReady
+      ..rate = settings.speechRate;
   }
 
   Future<void> requestMicrophone() async {
@@ -313,7 +336,11 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
         notifyListeners();
       case SttPhrase(text: final phrase):
         final t = phrase.trim();
-        if (!_isMeaningful(t)) return;
+        if (!_isMeaningful(t)) {
+          // Noise, cough, click: keep listening, but don't wait forever.
+          if (_listening && !_flushing) _restartNoSpeechTimer();
+          return;
+        }
         if (_flushing) {
           _phrases.add(t);
         } else if (_listening) {
@@ -398,11 +425,16 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     status = usingBluetoothMic ? 'Говорите (микрофон гарнитуры)…' : 'Говорите…';
     notifyListeners();
 
-    _noSpeechTimer = Timer(const Duration(seconds: 8), () {
-      if (_listening && !heardSpeech) _endListening(cancelled: true);
-    });
-    _maxTimer = Timer(const Duration(seconds: 45), () {
+    _restartNoSpeechTimer();
+    _maxTimer = Timer(const Duration(seconds: 40), () {
       if (_listening) finishListening();
+    });
+  }
+
+  void _restartNoSpeechTimer() {
+    _noSpeechTimer?.cancel();
+    _noSpeechTimer = Timer(const Duration(seconds: 8), () {
+      if (_listening) _endListening(cancelled: true);
     });
   }
 
@@ -501,9 +533,7 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     await native.setSessionActive(true);
 
     if (speak) {
-      speech
-        ..useSystemVoice = settings.voice == 'system'
-        ..rate = settings.speechRate;
+      _configureSpeech();
       await speech.begin();
     }
 
@@ -639,9 +669,7 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _say(String text, bool speak, int turn) async {
     if (!speak || turn != _turn) return;
-    speech
-      ..useSystemVoice = settings.voice == 'system'
-      ..rate = settings.speechRate;
+    _configureSpeech();
     state = AssistantState.speaking;
     notifyListeners();
     await speech.say(cleanForSpeech(text));
@@ -691,9 +719,7 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> testVoice() async {
     if (busy || state == AssistantState.listening) return;
     if (settings.voice == 'system' && !systemTtsReady) await initSystemVoice();
-    speech
-      ..useSystemVoice = settings.voice == 'system'
-      ..rate = settings.speechRate;
+    _configureSpeech();
     await speech.say('Привет! Так звучит мой голос. Спросите меня о чём-нибудь.');
   }
 
@@ -706,9 +732,8 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
   /// Called by the settings page after a change.
   Future<void> settingsChanged() async {
     await settings.save();
-    speech
-      ..useSystemVoice = settings.voice == 'system'
-      ..rate = settings.speechRate;
+    if (settings.voice != 'system' && ttsReady) ttsError = null;
+    _configureSpeech();
     if (settings.voice == 'system' && !systemTtsReady) await initSystemVoice();
     if (state == AssistantState.idle) status = _idleStatus();
     notifyListeners();

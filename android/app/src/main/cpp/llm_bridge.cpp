@@ -281,6 +281,22 @@ int32_t llmb_init(const char * backend_dir) {
     return static_cast<int32_t>(ggml_backend_dev_count());
 }
 
+const char * llmb_system_info(void) {
+    static std::string info;
+    info = "устройств: " + std::to_string(ggml_backend_dev_count());
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        info += "; ";
+        info += ggml_backend_dev_name(dev);
+        info += " (";
+        info += ggml_backend_dev_description(dev);
+        info += ")";
+    }
+    info += "\n";
+    info += llama_print_system_info();
+    return info.c_str();
+}
+
 float llmb_load_progress(void) {
     return g_progress.load();
 }

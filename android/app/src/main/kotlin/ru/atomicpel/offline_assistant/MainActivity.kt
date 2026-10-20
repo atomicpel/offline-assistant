@@ -83,7 +83,25 @@ class MainActivity : FlutterActivity() {
             if (!coldStart && sink != null) sink.success(trigger) else pendingTrigger = trigger
         } else if (action == Intent.ACTION_MAIN) {
             showOverLockScreen(false)
+            smokeTrigger(intent)?.let { pendingTrigger = it }
         }
+    }
+
+    /**
+     * Self-test used by the CI emulator run: `am start ... --es smoke_model file://<file>`.
+     * Only files inside the app's own external folder are accepted.
+     */
+    private fun smokeTrigger(intent: Intent): Map<String, Any?>? {
+        val model = intent.getStringExtra("smoke_model") ?: return null
+        val own = getExternalFilesDir(null)?.canonicalPath ?: return null
+        val uri = Uri.parse(model)
+        val path = uri.path ?: return null
+        if (uri.scheme != "file" || !java.io.File(path).canonicalPath.startsWith("$own/")) return null
+        return mapOf(
+            "type" to "smoke",
+            "model" to model,
+            "question" to intent.getStringExtra("smoke_question"),
+        )
     }
 
     private fun showOverLockScreen(enable: Boolean) {

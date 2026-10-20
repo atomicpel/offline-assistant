@@ -17,6 +17,9 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RELEASE_TAG: v1.0.${{ github.run_number }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -40,8 +43,8 @@ jobs:
 
       - name: Версии
         run: |
-          flutter --version
-          java -version
+          mkdir -p report
+          { flutter --version; java -version 2>&1; } | tee report/versions.txt
 
       - name: Исходники llama.cpp
         run: |
@@ -61,34 +64,47 @@ jobs:
         run: |
           flutter create --org ru.atomicpel --project-name offline_assistant --platforms android .
           rm -f test/widget_test.dart
-          python3 scripts/patch_android.py
+          python3 scripts/patch_android.py > report/gradle-patch.txt
           cat android/gradle.properties
 
       - name: Анализ кода
-        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+        run: |
+          set -o pipefail
+          flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | tee report/analyze.txt
 
       - name: Тесты
-        run: flutter test
+        run: |
+          set -o pipefail
+          flutter test 2>&1 | tee report/tests.txt
 
       - name: CMake для Android
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.31.6" > /dev/null
 
       - name: Сборка APK
         run: |
+          set -o pipefail
           export RELEASE_KEYSTORE="$GITHUB_WORKSPACE/android/keystore/release.jks"
           export RELEASE_KEYSTORE_PASSWORD="$(cat android/keystore/password.txt)"
-          flutter build apk --release --target-platform android-arm64 --build-number "${{ github.run_number }}"
+          flutter build apk --release --target-platform android-arm64 --build-number "${{ github.run_number }}" 2>&1 | tee report/build.txt
 
       - name: Проверка APK
         run: |
           APK=build/app/outputs/flutter-apk/app-release.apk
           ls -la "$APK"
-          unzip -l "$APK" | grep -E 'lib/arm64-v8a/|assets/models/(manifest|asr|tts/voice)' | awk '{print $1, $4}'
+          unzip -l "$APK" | tee report/apk-contents.txt | grep -E 'lib/arm64-v8a/|assets/models/(manifest|asr|tts/voice)' | awk '{print $1, $4}'
           for lib in libllm_bridge.so libllama.so libllama-common.so libggml.so libggml-base.so libc++_shared.so libsherpa-onnx-c-api.so libonnxruntime.so; do
             unzip -l "$APK" | grep -q "lib/arm64-v8a/$lib" || { echo "Нет $lib в APK"; exit 1; }
           done
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libggml-cpu-' || { echo "Нет модулей libggml-cpu-*"; exit 1; }
           cp "$APK" offline-assistant.apk
+
+      - name: Отчёт о сборке
+        if: always()
+        run: |
+          mkdir -p report
+          tail -n 400 report/build.txt > report/build-tail.txt 2>/dev/null || true
+          rm -f report/build.txt
+          (cd report && zip -q ../build-report.zip ./*) || true
 
       - uses: actions/upload-artifact@v4
         with:
@@ -101,8 +117,54 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v1.0.${{ github.run_number }}"
-          gh release create "$TAG" offline-assistant.apk \
+          gh release create "$RELEASE_TAG" offline-assistant.apk build-report.zip \
             --title "Ассистент, сборка ${{ github.run_number }}" \
-            --notes "Коммит ${GITHUB_SHA::7}. Голос: $VOICE. Установите offline-assistant.apk на телефон (arm64)." \
+            --notes "Коммит ${GITHUB_SHA::7}. Голос: $VOICE. Установите offline-assistant.apk на телефон (arm64). Проверка в эмуляторе: выполняется…" \
             --latest
+
+  smoke-test:
+    name: Проверка в эмуляторе
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: offline-assistant-apk
+
+      - name: Маленькая тестовая модель
+        run: |
+          curl -fL --retry 3 -o tiny.gguf https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q4_0.gguf \
+            || curl -fL --retry 3 -o tiny.gguf https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories15M.gguf
+          ls -la tiny.gguf
+
+      - name: KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Запуск в эмуляторе
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: google_apis
+          ram-size: 6144M
+          disk-size: 6000M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash scripts/smoke_test.sh offline-assistant.apk tiny.gguf smoke
+
+      - name: Результаты в релиз
+        if: always() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd smoke 2>/dev/null && zip -q ../smoke-report.zip ./*) || echo "no smoke output" > smoke-report.txt
+          [ -f smoke-report.zip ] && gh release upload "$RELEASE_TAG" smoke-report.zip --clobber
+          [ -f smoke/screen.png ] && cp smoke/screen.png smoke-screen.png && gh release upload "$RELEASE_TAG" smoke-screen.png --clobber
+          if grep -q 'SMOKE: answer' smoke/app-log.txt 2>/dev/null; then MSG="пройдена"; else MSG="не пройдена (см. smoke-report.zip)"; fi
+          gh release edit "$RELEASE_TAG" --notes "Коммит ${GITHUB_SHA::7}. Установите offline-assistant.apk на телефон (arm64). Проверка в эмуляторе: $MSG."

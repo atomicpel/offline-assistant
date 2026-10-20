@@ -364,7 +364,7 @@ class _SliderTile extends StatelessWidget {
           if (subtitle != null)
             Text(subtitle!, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
           Slider(
-            value: value.clamp(min, max),
+            value: value.clamp(min, max).toDouble(),
             min: min,
             max: max,
             divisions: divisions,
