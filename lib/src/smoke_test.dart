@@ -50,6 +50,13 @@ Future<void> runSmokeTest(Assistant a, Map<String, dynamic> trigger) async {
       await a.loadModel();
       logMsg('SMOKE: llm loaded=${a.llmReady} ${a.llmError ?? ''}');
       logMsg('SMOKE: llm info ${a.llm.info.replaceAll('\n', ' / ')}');
+      await a.warmUp();
+      logMsg('SMOKE: warm-up done');
+      if (a.llmReady) {
+        await a.runSpeedTest().timeout(const Duration(minutes: 5));
+        logMsg('SMOKE: speed ${a.speedResults.map((r) => '${r.threads}:${r.prompt.toStringAsFixed(0)}/${r.gen.toStringAsFixed(1)}').join(' ')} '
+            '-> threads ${a.threadCount}');
+      }
 
       // 3. Full answer, spoken.
       if (a.llmReady) {

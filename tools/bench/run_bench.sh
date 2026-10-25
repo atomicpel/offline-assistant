@@ -75,14 +75,14 @@ for m in "$MODELS"/*.gguf; do
   [ -s "$m" ] || continue
   echo
   echo "######## $(basename "$m") (config $CFG)"
-  BACKEND_DIR="$LIBDIR" timeout 1800 "$BIN" "$m" 1,2,3,4 1
+  BACKEND_DIR="$LIBDIR" timeout 1800 "$BIN" "$m" 1,2 1
   if [ "$CFG" = a ]; then
     # same build, but force the variant without SVE (NEON + dotprod) to see if SVE code paths are slower
     NOSVE="$ROOT/nosve-libs"; rm -rf "$NOSVE"; mkdir -p "$NOSVE"
     cp "$LIBDIR"/libggml-cpu-armv8.2_2.so "$NOSVE"/ 2>/dev/null
     if ls "$NOSVE"/*.so > /dev/null 2>&1; then
       echo; echo "######## $(basename "$m") forced variant armv8.2_2 (no SVE, no i8mm)"
-      BACKEND_DIR="$NOSVE" timeout 1800 "$BIN" "$m" 4 0 | grep -E 'devices|CPU :|threads|first visible|answer|load'
+      BACKEND_DIR="$NOSVE" timeout 1800 "$BIN" "$m" 2 0 | grep -E 'devices|CPU :|threads|first visible|answer|load'
     fi
   fi
 done

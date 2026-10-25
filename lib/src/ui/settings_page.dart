@@ -99,6 +99,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                 child: Text(a.llm.info, style: theme.textTheme.bodySmall),
               ),
+            if (s.modelUri != null) _copyTile(theme),
             _DropdownTile<int>(
               title: 'Размер контекста',
               subtitle: 'Сколько диалога помнит модель. Больше — больше памяти.',
@@ -111,16 +112,20 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             _SliderTile(
               title: 'Потоки процессора',
+              subtitle: 'Авто — по числу быстрых ядер. Все ядра обычно медленнее: '
+                  'нейросеть ждёт ядро, занятое озвучкой или экраном.',
               valueLabel: s.threads == 0 ? 'авто (${a.threadCount})' : '${s.threads}',
               value: s.threads.toDouble(),
               min: 0,
-              max: 8,
-              divisions: 8,
+              max: a.cpu.total.toDouble(),
+              divisions: a.cpu.total,
               onChanged: (v) {
                 s.threads = v.round();
-                _changed(reload: true);
+                a.llm.setThreads(a.threadCount);
+                _changed();
               },
             ),
+            _speedTest(theme),
             if (_needsReload && s.modelUri != null)
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -306,6 +311,94 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+extension on _SettingsPageState {
+  Widget _copyTile(ThemeData theme) {
+    if (a.copyProgress != null) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Копирую модель в память приложения…'),
+            const SizedBox(height: 6),
+            LinearProgressIndicator(value: a.copyProgress! > 0 ? a.copyProgress : null),
+            TextButton(onPressed: a.cancelCopy, child: const Text('Отмена')),
+          ],
+        ),
+      );
+    }
+    if (a.modelCopied) {
+      return ListTile(
+        leading: const Icon(Icons.bolt),
+        title: const Text('Модель в памяти приложения'),
+        subtitle: const Text('Загружается быстро. Файл в «Загрузках» больше не нужен для работы.'),
+        trailing: TextButton(
+          onPressed: a.llmLoading ? null : () async {
+            await a.deleteModelCopy();
+            await a.loadModel();
+          },
+          child: const Text('Удалить копию'),
+        ),
+      );
+    }
+    final freeGb = ((a.device['freeStorageMb'] as int?) ?? 0) / 1024;
+    return ListTile(
+      leading: const Icon(Icons.drive_file_move_outline),
+      title: const Text('Перенести модель в память приложения'),
+      subtitle: Text('Загрузка станет в несколько раз быстрее (чтение из «Загрузок» идёт через медленный '
+          'слой Android). Займёт ещё ${_size(s.modelSize)}, свободно ${freeGb.toStringAsFixed(1)} ГБ; '
+          'файл в «Загрузках» после этого можно удалить.'),
+      trailing: FilledButton.tonal(
+        onPressed: a.llmLoading ? null : a.copyModelToApp,
+        child: const Text('Перенести'),
+      ),
+      isThreeLine: true,
+    );
+  }
+
+  Widget _speedTest(ThemeData theme) {
+    final results = a.speedResults;
+    final best = results.isEmpty
+        ? null
+        : results.reduce((x, y) => x.exchangeSeconds <= y.exchangeSeconds ? x : y).threads;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: a.llmReady && !a.speedTesting && !a.busy ? a.runSpeedTest : null,
+                icon: const Icon(Icons.speed),
+                label: const Text('Тест скорости'),
+              ),
+              const SizedBox(width: 12),
+              if (a.speedTesting)
+                const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+            ],
+          ),
+          Text(
+            'Замерит скорость с разным числом потоков (около минуты) и выберет лучшее.',
+            style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+          ),
+          for (final r in results)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                '${r.threads} пот.: чтение ${r.prompt.toStringAsFixed(0)} ток/с, '
+                'ответ ${r.gen.toStringAsFixed(1)} ток/с${!a.speedTesting && r.threads == best ? '  ← выбрано' : ''}',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: !a.speedTesting && r.threads == best ? FontWeight.bold : null,
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

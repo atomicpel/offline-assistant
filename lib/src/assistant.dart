@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'app_log.dart';
+import 'llm/cpu_info.dart';
 import 'llm/llm_engine.dart';
 import 'native_api.dart';
 import 'settings.dart';
@@ -57,6 +59,12 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
   bool heardSpeech = false;
   bool usingBluetoothMic = false;
 
+  final CpuInfo cpu = CpuInfo.detect();
+  List<LlmBench> speedResults = const [];
+  bool speedTesting = false;
+  double? copyProgress; // copying the model into the app's storage
+  String? memoryWarning;
+
   final List<ChatEntry> entries = [];
   final List<ChatMessage> _history = [];
   DateTime _lastInteraction = DateTime.now();
@@ -76,11 +84,13 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
   bool get busy => state == AssistantState.thinking || state == AssistantState.speaking;
 
   int get threadCount {
-    if (settingsLoaded && settings.threads > 0) return settings.threads;
-    final cpus = (device['cpus'] as int?) ?? Platform.numberOfProcessors;
-    if (cpus >= 6) return 4;
-    if (cpus >= 4) return 3;
-    return cpus > 1 ? cpus - 1 : 1;
+    if (settingsLoaded && settings.threads > 0) return min(settings.threads, cpu.total);
+    return cpu.defaultThreads;
+  }
+
+  bool get modelCopied {
+    final p = settings.modelLocalPath;
+    return p != null && File(p).existsSync();
   }
 
   // -------------------------------------------------------------------------
@@ -99,6 +109,7 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     }
     logMsg('Устройство: ${device['device']}, Android API ${device['sdk']}, '
         'ядер ${device['cpus']}, ОЗУ ${device['totalRamMb']} МБ (свободно ${device['availRamMb']} МБ)');
+    logMsg('Процессор: ${cpu.description}; потоков для нейросети: $threadCount');
 
     _configureSpeech();
     WidgetsBinding.instance.addObserver(this);
@@ -137,6 +148,56 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
       unawaited(runSmokeTest(this, trigger));
     } else {
       _onTrigger(trigger);
+    }
+  }
+
+  void _checkMemory() {
+    final total = (device['totalRamMb'] as int?) ?? 0;
+    final size = settings.modelSize > 0 ? settings.modelSize ~/ (1024 * 1024) : 0;
+    memoryWarning = (total > 0 && size > total * 0.55)
+        ? 'Модель (${(size / 1024).toStringAsFixed(1)} ГБ) велика для памяти телефона '
+            '(${(total / 1024).toStringAsFixed(1)} ГБ): ответы будут медленными, лучше модель поменьше.'
+        : null;
+    if (memoryWarning != null) logMsg(memoryWarning!);
+  }
+
+  /// System prompt + history, without the next question.
+  List<ChatMessage> _contextMessages() => [
+        ChatMessage('system', '${settings.systemPrompt}\nСегодня ${dateForPrompt(DateTime.now())}.'),
+        ..._history,
+      ];
+
+  Future<void>? _warming;
+
+  /// Processes the system prompt and the conversation so far in advance, so
+  /// that only the new question has to be read when it arrives.
+  Future<void> warmUp() async {
+    if (!llm.isLoaded || llm.isGenerating || speedTesting) return;
+    final running = _warming;
+    if (running != null) return running;
+    final f = () async {
+      final sw = Stopwatch()..start();
+      try {
+        final n = await llm.prefill(_contextMessages());
+        if (n > 0) logMsg('Подготовлено заранее: $n токенов за ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} с');
+      } catch (e) {
+        logMsg('Подготовка контекста: ${_message(e)}');
+      }
+    }();
+    _warming = f;
+    try {
+      await f;
+    } finally {
+      _warming = null;
+    }
+  }
+
+  /// Forgets a conversation that has been idle for a while.
+  void _expireHistory() {
+    final now = DateTime.now();
+    if (now.difference(_lastInteraction) > const Duration(minutes: 15) && _history.isNotEmpty) {
+      _history.clear();
+      entries.add(ChatEntry('info', 'Новый разговор'));
     }
   }
 
@@ -222,11 +283,14 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
       return;
     }
+    final oldCopy = settings.modelLocalPath;
     settings
       ..modelUri = r['uri'] as String
       ..modelName = name
-      ..modelSize = (r['size'] as int?) ?? -1;
+      ..modelSize = (r['size'] as int?) ?? -1
+      ..modelLocalPath = null;
     await settings.save();
+    if (oldCopy != null) await native.deleteFile(oldCopy);
     logMsg('Выбрана модель $name');
     await loadModel();
   }
@@ -256,14 +320,19 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     final sw = Stopwatch()..start();
     try {
-      final fd = await native.openModelFd(uri);
+      final local = modelCopied ? settings.modelLocalPath! : null;
+      final fd = local == null ? await native.openModelFd(uri) : -1;
       final info = await llm.load(
         fd: fd,
+        path: local ?? '',
         contextSize: settings.contextSize,
         threads: threadCount,
         backendDir: device['nativeLibDir'] as String,
       );
-      logMsg('Модель загружена за ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} с: $info');
+      logMsg('Модель загружена за ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} с '
+          '(${local == null ? 'из выбранного файла' : 'из памяти приложения'}, потоков $threadCount): $info');
+      _checkMemory();
+      unawaited(warmUp());
     } catch (e) {
       llmError = _message(e);
       logMsg('Ошибка загрузки модели: $llmError');
@@ -286,6 +355,10 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
       case 'assets':
         final total = (e['total'] as int?) ?? 0;
         assetProgress = total > 0 ? ((e['done'] as int?) ?? 0) / total : null;
+        notifyListeners();
+      case 'copy':
+        final total = (e['total'] as int?) ?? 0;
+        copyProgress = total > 0 ? ((e['done'] as int?) ?? 0) / total : null;
         notifyListeners();
       case 'captureError':
         logMsg('Микрофон: ${e['message']}');
@@ -408,6 +481,8 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     heardSpeech = false;
     _phrases.clear();
     _flushing = false;
+    _expireHistory();
+    unawaited(warmUp()); // runs while the user is speaking
     stt.begin(endSilence: settings.endSilence);
     try {
       usingBluetoothMic = await native.startCapture(preferBluetooth: settings.preferBluetooth);
@@ -482,12 +557,8 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     await _stopOutput();
     if (turn != _turn) return;
 
-    final now = DateTime.now();
-    if (now.difference(_lastInteraction) > const Duration(minutes: 15) && _history.isNotEmpty) {
-      _history.clear();
-      entries.add(ChatEntry('info', 'Новый разговор'));
-    }
-    _lastInteraction = now;
+    _expireHistory();
+    _lastInteraction = DateTime.now();
 
     entries.add(ChatEntry('user', question));
     final speak = spoken || settings.speakTypedAnswers;
@@ -506,6 +577,12 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
 
+    if (speedTesting) {
+      entries.add(ChatEntry('info', 'Идёт тест скорости, подождите несколько секунд'));
+      notifyListeners();
+      _afterAnswer(false, turn);
+      return;
+    }
     if (!llm.isLoaded && _modelLoad != null) {
       state = AssistantState.thinking;
       status = 'Загружаю модель…';
@@ -622,14 +699,27 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     final total = sw.elapsedMilliseconds;
-    final s = started;
+    final st = result?.stats ?? const <String, dynamic>{};
+    final nGen = (st['gen'] as num?)?.toInt() ?? 0;
+    final genMs = (st['gen_ms'] as num?)?.toDouble() ?? 0;
+    final promptTokens = (st['prompt'] as num?)?.toInt() ?? started?.promptTokens ?? 0;
+    final reused = (st['reused'] as num?)?.toInt() ?? started?.reusedTokens ?? 0;
+    final promptMs = (st['prompt_ms'] as num?)?.toDouble() ?? 0;
+    final newTokens = promptTokens - reused;
     entry.meta = [
       if (firstTokenMs != null) 'первые слова через ${(firstTokenMs / 1000).toStringAsFixed(1)} с',
+      if (nGen > 1 && genMs > 0) '${(nGen * 1000 / genMs).toStringAsFixed(1)} ток/с',
       'всего ${(total / 1000).toStringAsFixed(1)} с',
-      if (s != null) 'запрос ${s.promptTokens} ток. (из кэша ${s.reusedTokens})',
     ].join(' · ');
-    logMsg('Ответ: ${entry.meta}');
+    logMsg('Ответ: ${entry.meta}; запрос $promptTokens ток., из кэша $reused, '
+        'новых $newTokens за ${(promptMs / 1000).toStringAsFixed(1)} с'
+        '${newTokens > 0 && promptMs > 0 ? ' (${(newTokens * 1000 / promptMs).toStringAsFixed(0)} ток/с)' : ''}; '
+        'сгенерировано $nGen ток. за ${(genMs / 1000).toStringAsFixed(1)} с'
+        '${(st['hidden'] as num? ?? 0) > 0 ? ', служебных ${st['hidden']}' : ''}; '
+        'потоков ${st['threads'] ?? threadCount}; чтений с диска ${st['majflt'] ?? '?'}; '
+        'окончание: ${result?.stop.name ?? '?'}');
     notifyListeners();
+    unawaited(warmUp()); // prepare the history for the next question while speaking
 
     if (speak && turn == _turn) {
       state = AssistantState.speaking;
@@ -640,8 +730,7 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   List<ChatMessage> _buildMessages(String question) => [
-        ChatMessage('system', '${settings.systemPrompt}\nСегодня ${dateForPrompt(DateTime.now())}.'),
-        ..._history,
+        ..._contextMessages(),
         ChatMessage('user', question),
       ];
 
@@ -714,6 +803,76 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
     await speech.stop();
+  }
+
+  /// Measures speed with several thread counts and keeps the fastest.
+  Future<void> runSpeedTest() async {
+    if (!llm.isLoaded || speedTesting || busy || state == AssistantState.listening) return;
+    final running = _warming;
+    if (running != null) await running;
+    speedTesting = true;
+    speedResults = const [];
+    notifyListeners();
+    final results = <LlmBench>[];
+    try {
+      for (final t in cpu.candidates) {
+        final r = await llm.bench(t);
+        results.add(r);
+        speedResults = List.unmodifiable(results);
+        logMsg('Тест скорости: потоков $t — чтение ${r.prompt.toStringAsFixed(1)} ток/с, '
+            'ответ ${r.gen.toStringAsFixed(1)} ток/с, чтений с диска ${r.majflt}');
+        notifyListeners();
+      }
+      results.sort((a, b) => a.exchangeSeconds.compareTo(b.exchangeSeconds));
+      final best = results.first.threads;
+      settings.threads = best;
+      await settings.save();
+      llm.setThreads(best);
+      logMsg('Тест скорости: выбрано потоков $best');
+    } catch (e) {
+      logMsg('Тест скорости: ${_message(e)}');
+      llm.setThreads(threadCount);
+    } finally {
+      speedTesting = false;
+      notifyListeners();
+    }
+    unawaited(warmUp()); // the test cleared the cache
+  }
+
+  /// Copies the selected model into the app's private storage (loads much faster).
+  Future<void> copyModelToApp() async {
+    final uri = settings.modelUri;
+    if (uri == null || copyProgress != null) return;
+    copyProgress = 0;
+    notifyListeners();
+    try {
+      final sw = Stopwatch()..start();
+      final path = await native.copyModel(uri, settings.modelName ?? 'model.gguf');
+      settings.modelLocalPath = path;
+      await settings.save();
+      logMsg('Модель скопирована в память приложения за ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(0)} с');
+      copyProgress = null;
+      notifyListeners();
+      await loadModel();
+    } catch (e) {
+      llmError = 'Копирование: ${_message(e)}';
+      logMsg(llmError!);
+    } finally {
+      copyProgress = null;
+      notifyListeners();
+    }
+  }
+
+  Future<void> cancelCopy() => native.cancelCopy();
+
+  Future<void> deleteModelCopy() async {
+    final p = settings.modelLocalPath;
+    if (p == null) return;
+    settings.modelLocalPath = null;
+    await settings.save();
+    await native.deleteFile(p);
+    logMsg('Копия модели удалена');
+    notifyListeners();
   }
 
   Future<void> testVoice() async {

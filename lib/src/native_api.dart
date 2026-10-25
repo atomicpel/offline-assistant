@@ -55,6 +55,15 @@ class NativeApi {
 
   Future<int> openModelFd(String uri) async => (await _call<int>('openModelFd', {'uri': uri}))!;
 
+  /// Copies the model into the app's private storage; progress comes as 'copy' events.
+  Future<String> copyModel(String uri, String name) async =>
+      (await _call<String>('copyModel', {'uri': uri, 'name': name}))!;
+
+  Future<void> cancelCopy() => _call<void>('cancelCopy');
+
+  /// Deletes a file inside the app's own folder.
+  Future<bool> deleteFile(String path) async => (await _call<bool>('deleteFile', {'path': path})) ?? false;
+
   /// Returns true if the Bluetooth headset microphone is used.
   Future<bool> startCapture({required bool preferBluetooth}) async {
     final r = await _call<Map>('startCapture', {'preferBluetooth': preferBluetooth});
