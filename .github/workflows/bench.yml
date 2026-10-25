@@ -1,7 +1,8 @@
 name: Замер скорости (ARM)
 
 # Runs the real Gemma 4 E2B model through the app's native bridge on an ARM64
-# server with a phone-like instruction set (SVE2, i8mm, dotprod).
+# server with a phone-like instruction set (SVE2, i8mm, dotprod) and compares
+# llama.cpp build options and CPU code variants.
 on:
   workflow_dispatch:
   push:
@@ -19,16 +20,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - cfg: a
+          - cfg: plain
             cmake: ''
-          - cfg: b
-            cmake: '-DLLMB_OPENMP=ON -DLLMB_KLEIDIAI=ON'
+          - cfg: kleidi
+            cmake: '-DLLMB_KLEIDIAI=ON'
+          - cfg: kleidi-omp
+            cmake: '-DLLMB_KLEIDIAI=ON -DLLMB_OPENMP=ON'
     steps:
       - uses: actions/checkout@v4
       - name: Инструменты
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake clang > /dev/null
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake clang libomp-dev > /dev/null
       - name: Замер
-        run: bash tools/bench/run_bench.sh ${{ matrix.cfg }} -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ ${{ matrix.cmake }}
+        run: bash tools/bench/run_variants.sh ${{ matrix.cfg }} -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ ${{ matrix.cmake }}
       - name: Результаты
         if: always()
         env:

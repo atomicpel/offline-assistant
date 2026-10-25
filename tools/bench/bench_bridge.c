@@ -74,7 +74,8 @@ int main(int argc, char ** argv) {
     const char * list = argc > 2 ? argv[2] : "1,2,4";
     int busy_n = argc > 3 ? atoi(argv[3]) : 1;
 
-    printf("devices=%d\n%s\n", llmb_init(getenv("BACKEND_DIR")), llmb_system_info());
+    const int devices = llmb_init(getenv("BACKEND_DIR"));
+    printf("devices=%d\n%s\n", devices, llmb_system_info());
 
     int threads[16], nt = 0;
     char tmp[128];
