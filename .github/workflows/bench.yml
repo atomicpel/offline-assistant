@@ -26,9 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Инструменты
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake > /dev/null
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake clang > /dev/null
       - name: Замер
-        run: bash tools/bench/run_bench.sh ${{ matrix.cfg }} ${{ matrix.cmake }}
+        run: bash tools/bench/run_bench.sh ${{ matrix.cfg }} -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ ${{ matrix.cmake }}
       - name: Результаты
         if: always()
         env:
@@ -36,5 +36,6 @@ jobs:
         run: |
           TAG="bench-${{ github.run_number }}"
           gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --prerelease --title "Замер скорости ${{ github.run_number }}" --notes "Служебный замер, можно удалить." --target "$GITHUB_SHA" || true
-          (cd bench-out && zip -q "../bench-${{ matrix.cfg }}.zip" ./*.txt)
+          (cd bench-out && zip -q "../bench-${{ matrix.cfg }}.zip" ./*.txt) || echo "no results"
+          [ -f "bench-${{ matrix.cfg }}.zip" ] || exit 0
           gh release upload "$TAG" "bench-${{ matrix.cfg }}.zip" --clobber
