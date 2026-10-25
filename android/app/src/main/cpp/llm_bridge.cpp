@@ -45,6 +45,7 @@ std::mutex         g_mutex;          // guards g_error / g_log_tail
 std::string        g_error;
 std::string        g_error_copy;     // returned to the caller
 std::string        g_log_tail;       // last error/warning lines from llama.cpp
+std::string        g_cpu_module;     // which libggml-cpu-*.so variant was loaded
 
 void set_error(const std::string & msg) {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -65,6 +66,13 @@ std::string log_tail() {
 void log_callback(ggml_log_level level, const char * text, void * /*user_data*/) {
     if (text == nullptr) {
         return;
+    }
+    if (const char * p = strstr(text, "loaded CPU backend from ")) {
+        std::string path(p + strlen("loaded CPU backend from "));
+        while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) path.pop_back();
+        const size_t slash = path.find_last_of('/');
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_cpu_module = slash == std::string::npos ? path : path.substr(slash + 1);
     }
 #ifdef __ANDROID__
     int prio = ANDROID_LOG_DEBUG;
@@ -407,6 +415,12 @@ const char * llmb_system_info(void) {
         info += " (";
         info += ggml_backend_dev_description(dev);
         info += ")";
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_cpu_module.empty()) {
+            info += "; модуль " + g_cpu_module;
+        }
     }
     info += "\n";
     info += llama_print_system_info();

@@ -135,6 +135,12 @@ jobs:
             unzip -l "$APK" | grep -q "lib/$TARGET_ABI/$lib" || { echo "Нет $lib в APK"; exit 1; }
           done
           unzip -l "$APK" | grep -q "lib/$TARGET_ABI/libggml-cpu-" || { echo "Нет модулей libggml-cpu-*"; exit 1; }
+          if [ "$TARGET_ABI" = arm64-v8a ]; then
+            unzip -l "$APK" | grep -q "libggml-cpu-android_armv8.6_1.so" || { echo "Нет модуля android_armv8.6_1"; exit 1; }
+            ! unzip -l "$APK" | grep -q "libggml-cpu-android_armv9.0_1.so" || { echo "Модуль android_armv9.0_1 не исключён"; exit 1; }
+            grep -q "KLEIDIAI" build/app/intermediates/cxx/Release/*/logs/arm64-v8a/configure_stdout.txt 2>/dev/null \
+              || grep -rqi "kleidiai" android/app/.cxx 2>/dev/null || echo "Предупреждение: не нашёл KleidiAI в логах CMake"
+          fi
           cp "$APK" "offline-assistant-$TARGET_ABI.apk"
 
       - name: Отчёт о сборке
