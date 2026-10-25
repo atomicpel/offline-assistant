@@ -9,13 +9,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <random>
 #include <string>
 #include <vector>
 
+#include <sys/resource.h>
 #include <unistd.h>
 
 #ifdef __ANDROID__
@@ -24,6 +27,18 @@
 #endif
 
 namespace {
+
+using clock_type = std::chrono::steady_clock;
+
+double ms_since(clock_type::time_point t0) {
+    return std::chrono::duration<double, std::milli>(clock_type::now() - t0).count();
+}
+
+long major_faults() {
+    rusage ru{};
+    getrusage(RUSAGE_SELF, &ru);
+    return ru.ru_majflt;
+}
 
 std::atomic<float> g_progress{0.0f};
 std::mutex         g_mutex;          // guards g_error / g_log_tail
@@ -101,6 +116,17 @@ enum stop_reason : int32_t {
     STOP_ERROR     = 5,
 };
 
+struct run_stats {
+    int32_t n_prompt  = 0;
+    int32_t n_reused  = 0;
+    int32_t n_gen     = 0;
+    int32_t n_hidden  = 0;
+    double  prompt_ms = 0;
+    double  first_ms  = -1;
+    double  gen_ms    = 0;
+    long    majflt    = 0;
+};
+
 struct llmb_ctx {
     llama_model *              model = nullptr;
     llama_context *            ctx   = nullptr;
@@ -114,17 +140,25 @@ struct llmb_ctx {
 
     std::vector<llama_token>   cache;    // tokens currently stored in the KV cache (seq 0)
 
+    int32_t                    n_threads       = 1;
+    int32_t                    n_threads_batch = 1;
+
     bool                       generating  = false;
     int32_t                    stop        = STOP_RUNNING;
-    int32_t                    n_generated = 0;
     int32_t                    max_tokens  = 0;
+    int32_t                    hidden_run  = 0;     // consecutive control tokens
+    bool                       visible     = false; // some text was produced
     llama_token                pending     = LLAMA_TOKEN_NULL;  // sampled, not yet in the KV cache
     std::string                utf8_pending;
     std::string                out;
     std::string                info;
     std::string                rendered;
-    int32_t                    last_prompt_tokens = 0;
-    int32_t                    last_reused_tokens = 0;
+    std::string                json;
+
+    run_stats                  stats;
+    clock_type::time_point     t_start;
+    clock_type::time_point     t_gen;
+    long                       majflt_start = 0;
 };
 
 bool abort_cb(void * data) {
@@ -233,9 +267,70 @@ void reset_memory(llmb_ctx * h) {
     h->cache.clear();
 }
 
+// After a failed/aborted decode: keep what was evaluated successfully.
+void trim_memory_to_cache(llmb_ctx * h) {
+    llama_memory_t mem = llama_get_memory(h->ctx);
+    if (h->cache.empty() || !llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(h->cache.size()), -1)) {
+        reset_memory(h);
+    }
+}
+
+// Makes the KV cache hold exactly `tokens` (reusing the common prefix).
+// If need_logits, the last token is always (re)evaluated so that logits for
+// sampling are available. Returns 0 on success, -3 if aborted, -4 on error.
+int32_t sync_cache(llmb_ctx * h, const std::vector<llama_token> & tokens, bool need_logits, int32_t & n_reused) {
+    llama_memory_t mem = llama_get_memory(h->ctx);
+
+    size_t n_keep = 0;
+    while (n_keep < h->cache.size() && n_keep < tokens.size() && h->cache[n_keep] == tokens[n_keep]) {
+        ++n_keep;
+    }
+    if (need_logits && n_keep == tokens.size() && n_keep > 0) {
+        --n_keep;  // at least one token has to be evaluated to get logits
+    }
+    if (n_keep > 0 && llama_memory_seq_pos_min(mem, 0) > 0) {
+        n_keep = 0;  // part of the prefix was evicted (sliding window)
+    }
+    if (n_keep < h->cache.size()) {
+        if (n_keep == 0 || !llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(n_keep), -1)) {
+            reset_memory(h);
+            n_keep = 0;
+        } else {
+            h->cache.resize(n_keep);
+        }
+    }
+    n_reused = static_cast<int32_t>(n_keep);
+
+    const int32_t n_batch = static_cast<int32_t>(llama_n_batch(h->ctx));
+    const int32_t n_total = static_cast<int32_t>(tokens.size());
+    for (int32_t i = static_cast<int32_t>(n_keep); i < n_total; i += n_batch) {
+        const int32_t n = std::min(n_batch, n_total - i);
+        const bool last = i + n == n_total;
+        const int32_t ret = eval_tokens(h, tokens.data() + i, n, static_cast<llama_pos>(i), last);
+        if (ret != 0) {
+            trim_memory_to_cache(h);
+            if (h->abort_flag) {
+                return -3;
+            }
+            set_error("Ошибка обработки запроса (код " + std::to_string(ret) + "). " + log_tail());
+            return -4;
+        }
+        h->cache.insert(h->cache.end(), tokens.begin() + i, tokens.begin() + i + n);
+    }
+    return 0;
+}
+
+void finish_stats(llmb_ctx * h) {
+    if (h->t_gen.time_since_epoch().count() != 0) {
+        h->stats.gen_ms = ms_since(h->t_gen);
+    }
+    h->stats.majflt = major_faults() - h->majflt_start;
+}
+
 const char * finish(llmb_ctx * h, int32_t reason) {
     h->generating = false;
     h->stop       = reason;
+    finish_stats(h);
     if (!h->utf8_pending.empty()) {
         h->out.swap(h->utf8_pending);
         h->utf8_pending.clear();
@@ -261,6 +356,27 @@ void build_sampler(llmb_ctx * h, float temperature, float top_p) {
     llama_sampler_chain_add(h->smpl, llama_sampler_init_min_p(0.05f, 1));
     llama_sampler_chain_add(h->smpl, llama_sampler_init_temp(temperature));
     llama_sampler_chain_add(h->smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+}
+
+std::string json_escape(const std::string & s) {
+    std::string r;
+    r.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+            case '"':  r += "\\\""; break;
+            case '\\': r += "\\\\"; break;
+            case '\n': r += "\\n";  break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    r += buf;
+                } else {
+                    r += c;
+                }
+        }
+    }
+    return r;
 }
 
 } // namespace
@@ -307,7 +423,7 @@ const char * llmb_last_error(void) {
     return g_error_copy.c_str();
 }
 
-void * llmb_load(const char * path, int32_t fd, int32_t n_ctx, int32_t n_threads) {
+void * llmb_load(const char * path, int32_t fd, int32_t n_ctx, int32_t n_threads, int32_t n_threads_batch) {
     clear_error();
     g_progress = 0.0f;
 
@@ -365,13 +481,16 @@ void * llmb_load(const char * path, int32_t fd, int32_t n_ctx, int32_t n_threads
         n_ctx = n_ctx_train;
     }
 
+    h->n_threads       = std::max(1, n_threads);
+    h->n_threads_batch = std::max(1, n_threads_batch > 0 ? n_threads_batch : n_threads);
+
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx               = static_cast<uint32_t>(n_ctx);
     cp.n_batch             = 512;
     cp.n_ubatch            = 512;
     cp.n_seq_max           = 1;
-    cp.n_threads           = std::max(1, n_threads);
-    cp.n_threads_batch     = std::max(1, n_threads);
+    cp.n_threads           = h->n_threads;
+    cp.n_threads_batch     = h->n_threads_batch;
     cp.swa_full            = true;  // keeps prefix reuse working for sliding-window models (Gemma)
     cp.abort_callback      = abort_cb;
     cp.abort_callback_data = h;
@@ -409,14 +528,12 @@ void * llmb_load(const char * path, int32_t fd, int32_t n_ctx, int32_t n_threads
     char desc[256] = {0};
     llama_model_desc(h->model, desc, sizeof(desc));
     char buf[512];
-    snprintf(buf, sizeof(buf), "%s, %.2f ГБ, %.2f млрд параметров, контекст %u, потоков %d",
+    snprintf(buf, sizeof(buf), "%s, %.2f ГБ, %.2f млрд параметров, контекст %u",
              desc,
              static_cast<double>(llama_model_size(h->model)) / 1024.0 / 1024.0 / 1024.0,
              static_cast<double>(llama_model_n_params(h->model)) / 1e9,
-             llama_n_ctx(h->ctx), cp.n_threads);
+             llama_n_ctx(h->ctx));
     h->info = buf;
-    h->info += "\n";
-    h->info += llama_print_system_info();
 
     g_progress = 1.0f;
     return h;
@@ -425,6 +542,16 @@ void * llmb_load(const char * path, int32_t fd, int32_t n_ctx, int32_t n_threads
 const char * llmb_model_info(void * handle) {
     auto * h = static_cast<llmb_ctx *>(handle);
     return h ? h->info.c_str() : "";
+}
+
+void llmb_set_threads(void * handle, int32_t n_threads, int32_t n_threads_batch) {
+    auto * h = static_cast<llmb_ctx *>(handle);
+    if (h == nullptr) {
+        return;
+    }
+    h->n_threads       = std::max(1, n_threads);
+    h->n_threads_batch = std::max(1, n_threads_batch > 0 ? n_threads_batch : n_threads);
+    llama_set_n_threads(h->ctx, h->n_threads, h->n_threads_batch);
 }
 
 const char * llmb_render(void * handle, const char ** roles, const char ** contents, int32_t n_msgs, bool enable_thinking) {
@@ -439,6 +566,51 @@ const char * llmb_render(void * handle, const char ** roles, const char ** conte
     return h->rendered.c_str();
 }
 
+int32_t llmb_prefill(void * handle, const char ** roles, const char ** contents, int32_t n_msgs, bool enable_thinking) {
+    auto * h = static_cast<llmb_ctx *>(handle);
+    if (h == nullptr || h->generating) {
+        return -1;
+    }
+    clear_error();
+    h->abort_flag = false;
+
+    // The prompt for any next question starts with the common prefix of two
+    // prompts that differ only in the question.
+    std::vector<common_chat_msg> msgs = make_messages(roles, contents, n_msgs);
+    common_chat_msg probe;
+    probe.role = "user";
+    std::string p1, p2;
+    probe.content = "Привет";
+    msgs.push_back(probe);
+    if (!render_prompt(h, msgs, enable_thinking, p1)) {
+        return -1;
+    }
+    msgs.back().content = "Который час";
+    if (!render_prompt(h, msgs, enable_thinking, p2)) {
+        return -1;
+    }
+    const std::vector<llama_token> t1 = tokenize(h->vocab, p1);
+    const std::vector<llama_token> t2 = tokenize(h->vocab, p2);
+    size_t n = 0;
+    while (n < t1.size() && n < t2.size() && t1[n] == t2[n]) {
+        ++n;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    const int32_t n_ctx = static_cast<int32_t>(llama_n_ctx(h->ctx));
+    if (static_cast<int32_t>(n) + 64 >= n_ctx) {
+        return 0;  // history too long, llmb_start() will deal with it
+    }
+    std::vector<llama_token> prefix(t1.begin(), t1.begin() + static_cast<long>(n));
+    int32_t n_reused = 0;
+    const int32_t rc = sync_cache(h, prefix, false, n_reused);
+    if (rc != 0) {
+        return rc;
+    }
+    return static_cast<int32_t>(n) - n_reused;
+}
+
 int32_t llmb_start(void * handle, const char ** roles, const char ** contents, int32_t n_msgs,
                    float temperature, float top_p, int32_t max_tokens, bool enable_thinking) {
     auto * h = static_cast<llmb_ctx *>(handle);
@@ -449,10 +621,15 @@ int32_t llmb_start(void * handle, const char ** roles, const char ** contents, i
     h->abort_flag   = false;
     h->generating   = false;
     h->stop         = STOP_RUNNING;
-    h->n_generated  = 0;
     h->max_tokens   = max_tokens > 0 ? max_tokens : 512;
     h->pending      = LLAMA_TOKEN_NULL;
+    h->hidden_run   = 0;
+    h->visible      = false;
     h->utf8_pending.clear();
+    h->stats        = run_stats();
+    h->t_start      = clock_type::now();
+    h->t_gen        = clock_type::time_point();
+    h->majflt_start = major_faults();
 
     std::string prompt;
     if (!render_prompt(h, make_messages(roles, contents, n_msgs), enable_thinking, prompt)) {
@@ -474,50 +651,20 @@ int32_t llmb_start(void * handle, const char ** roles, const char ** contents, i
         return -2;
     }
 
-    // Reuse the longest common prefix that is already in the KV cache.
-    llama_memory_t mem = llama_get_memory(h->ctx);
-    size_t n_keep = 0;
-    while (n_keep < h->cache.size() && n_keep < tokens.size() && h->cache[n_keep] == tokens[n_keep]) {
-        ++n_keep;
-    }
-    if (n_keep == tokens.size()) {
-        --n_keep;  // at least one token has to be evaluated to get logits
-    }
-    if (n_keep > 0 && llama_memory_seq_pos_min(mem, 0) > 0) {
-        n_keep = 0;  // part of the prefix was evicted (sliding window)
-    }
-    if (n_keep < h->cache.size()) {
-        if (n_keep == 0 || !llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(n_keep), -1)) {
-            reset_memory(h);
-            n_keep = 0;
-        } else {
-            h->cache.resize(n_keep);
-        }
-    }
-    h->last_prompt_tokens = static_cast<int32_t>(tokens.size());
-    h->last_reused_tokens = static_cast<int32_t>(n_keep);
-
-    const int32_t n_batch = static_cast<int32_t>(llama_n_batch(h->ctx));
-    const int32_t n_total = static_cast<int32_t>(tokens.size());
-    for (int32_t i = static_cast<int32_t>(n_keep); i < n_total; i += n_batch) {
-        const int32_t n = std::min(n_batch, n_total - i);
-        const bool last = i + n == n_total;
-        const int32_t ret = eval_tokens(h, tokens.data() + i, n, static_cast<llama_pos>(i), last);
-        if (ret != 0) {
-            reset_memory(h);
-            if (h->abort_flag) {
-                h->stop = STOP_ABORTED;
-                return -3;
-            }
-            set_error("Ошибка обработки запроса (код " + std::to_string(ret) + "). " + log_tail());
-            h->stop = STOP_ERROR;
-            return -4;
-        }
-        h->cache.insert(h->cache.end(), tokens.begin() + i, tokens.begin() + i + n);
+    int32_t n_reused = 0;
+    const int32_t rc = sync_cache(h, tokens, true, n_reused);
+    h->stats.n_prompt  = static_cast<int32_t>(tokens.size());
+    h->stats.n_reused  = n_reused;
+    h->stats.prompt_ms = ms_since(h->t_start);
+    if (rc != 0) {
+        h->stop = rc == -3 ? STOP_ABORTED : STOP_ERROR;
+        finish_stats(h);
+        return rc;
     }
 
     build_sampler(h, temperature, top_p);
     h->generating = true;
+    h->t_gen = clock_type::now();
     return 0;
 }
 
@@ -540,28 +687,43 @@ const char * llmb_next(void * handle) {
             }
             const llama_token tok = h->pending;
             const int32_t ret = eval_tokens(h, &tok, 1, static_cast<llama_pos>(h->cache.size()), true);
+            h->pending = LLAMA_TOKEN_NULL;
             if (ret != 0) {
-                reset_memory(h);
+                trim_memory_to_cache(h);
                 if (!h->abort_flag) {
                     set_error("Ошибка генерации (код " + std::to_string(ret) + "). " + log_tail());
                 }
-                h->pending = LLAMA_TOKEN_NULL;
                 return finish(h, h->abort_flag ? STOP_ABORTED : STOP_ERROR);
             }
             h->cache.push_back(tok);
-            h->pending = LLAMA_TOKEN_NULL;
         }
 
-        if (h->n_generated >= h->max_tokens) {
+        if (h->stats.n_gen >= h->max_tokens) {
             return finish(h, STOP_MAX);
         }
 
         const llama_token tok = llama_sampler_sample(h->smpl, h->ctx, -1);
+        if (h->stats.first_ms < 0) {
+            h->stats.first_ms = ms_since(h->t_start);
+        }
         if (llama_vocab_is_eog(h->vocab, tok)) {
             return finish(h, STOP_EOG);
         }
         h->pending = tok;
-        h->n_generated++;
+        h->stats.n_gen++;
+
+        // Control tokens are never shown. One after the answer has started
+        // means the model left the answer (e.g. began another turn): stop.
+        if (llama_vocab_is_control(h->vocab, tok)) {
+            h->stats.n_hidden++;
+            h->hidden_run++;
+            if (h->visible || h->hidden_run >= 8) {
+                h->pending = LLAMA_TOKEN_NULL;  // not part of the answer
+                return finish(h, STOP_EOG);
+            }
+            continue;
+        }
+        h->hidden_run = 0;
 
         char buf[256];
         int32_t n = llama_token_to_piece(h->vocab, tok, buf, sizeof(buf), 0, false);
@@ -577,6 +739,7 @@ const char * llmb_next(void * handle) {
 
         const size_t ok = utf8_complete_prefix(h->utf8_pending);
         if (ok > 0) {
+            h->visible = true;
             h->out.assign(h->utf8_pending, 0, ok);
             h->utf8_pending.erase(0, ok);
             return h->out.c_str();
@@ -589,6 +752,76 @@ int32_t llmb_stop_reason(void * handle) {
     return h ? h->stop : STOP_ERROR;
 }
 
+const char * llmb_stats(void * handle) {
+    auto * h = static_cast<llmb_ctx *>(handle);
+    if (h == nullptr) {
+        return "{}";
+    }
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "{\"prompt\":%d,\"reused\":%d,\"prompt_ms\":%.1f,\"first_ms\":%.1f,"
+             "\"gen\":%d,\"hidden\":%d,\"gen_ms\":%.1f,\"majflt\":%ld,"
+             "\"threads\":%d,\"threads_batch\":%d,\"stop\":%d}",
+             h->stats.n_prompt, h->stats.n_reused, h->stats.prompt_ms, h->stats.first_ms,
+             h->stats.n_gen, h->stats.n_hidden, h->stats.gen_ms, h->stats.majflt,
+             h->n_threads, h->n_threads_batch, h->stop);
+    h->json = buf;
+    return h->json.c_str();
+}
+
+const char * llmb_bench(void * handle, int32_t n_prompt, int32_t n_gen) {
+    auto * h = static_cast<llmb_ctx *>(handle);
+    if (h == nullptr || h->generating) {
+        return "";
+    }
+    clear_error();
+    h->abort_flag = false;
+    reset_memory(h);
+
+    const int32_t n_vocab = llama_vocab_n_tokens(h->vocab);
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<int32_t> dist(0, n_vocab - 1);
+    std::vector<llama_token> tokens(static_cast<size_t>(std::max(n_prompt, 1)));
+    for (auto & t : tokens) {
+        t = dist(rng);
+    }
+
+    const int32_t n_batch = static_cast<int32_t>(llama_n_batch(h->ctx));
+    const long faults0 = major_faults();
+    auto t0 = clock_type::now();
+    const int32_t n_total = static_cast<int32_t>(tokens.size());
+    for (int32_t i = 0; i < n_total; i += n_batch) {
+        const int32_t n = std::min(n_batch, n_total - i);
+        if (eval_tokens(h, tokens.data() + i, n, i, i + n == n_total) != 0) {
+            reset_memory(h);
+            return "";
+        }
+    }
+    const double pp_ms = ms_since(t0);
+
+    t0 = clock_type::now();
+    llama_pos pos = n_total;
+    for (int32_t i = 0; i < n_gen; ++i) {
+        const llama_token tok = dist(rng);
+        if (eval_tokens(h, &tok, 1, pos++, true) != 0) {
+            reset_memory(h);
+            return "";
+        }
+    }
+    const double tg_ms = ms_since(t0);
+    const long faults = major_faults() - faults0;
+    reset_memory(h);
+
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "{\"pp\":%.2f,\"tg\":%.2f,\"pp_ms\":%.1f,\"tg_ms\":%.1f,\"majflt\":%ld,\"threads\":%d}",
+             pp_ms > 0 ? n_total * 1000.0 / pp_ms : 0.0,
+             tg_ms > 0 && n_gen > 0 ? n_gen * 1000.0 / tg_ms : 0.0,
+             pp_ms, tg_ms, faults, h->n_threads);
+    h->json = buf;
+    return h->json.c_str();
+}
+
 void llmb_abort(void * handle) {
     auto * h = static_cast<llmb_ctx *>(handle);
     if (h) {
@@ -598,12 +831,12 @@ void llmb_abort(void * handle) {
 
 int32_t llmb_last_prompt_tokens(void * handle) {
     auto * h = static_cast<llmb_ctx *>(handle);
-    return h ? h->last_prompt_tokens : 0;
+    return h ? h->stats.n_prompt : 0;
 }
 
 int32_t llmb_last_reused_tokens(void * handle) {
     auto * h = static_cast<llmb_ctx *>(handle);
-    return h ? h->last_reused_tokens : 0;
+    return h ? h->stats.n_reused : 0;
 }
 
 void llmb_free(void * handle) {

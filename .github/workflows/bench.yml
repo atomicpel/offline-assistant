@@ -1,0 +1,40 @@
+name: Замер скорости (ARM)
+
+# Runs the real Gemma 4 E2B model through the app's native bridge on an ARM64
+# server with a phone-like instruction set (SVE2, i8mm, dotprod).
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench]
+
+permissions:
+  contents: write
+
+jobs:
+  bench:
+    name: Замер (${{ matrix.cfg }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cfg: a
+            cmake: ''
+          - cfg: b
+            cmake: '-DLLMB_OPENMP=ON -DLLMB_KLEIDIAI=ON'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Инструменты
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake > /dev/null
+      - name: Замер
+        run: bash tools/bench/run_bench.sh ${{ matrix.cfg }} ${{ matrix.cmake }}
+      - name: Результаты
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="bench-${{ github.run_number }}"
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --prerelease --title "Замер скорости ${{ github.run_number }}" --notes "Служебный замер, можно удалить." --target "$GITHUB_SHA" || true
+          (cd bench-out && zip -q "../bench-${{ matrix.cfg }}.zip" ./*.txt)
+          gh release upload "$TAG" "bench-${{ matrix.cfg }}.zip" --clobber
