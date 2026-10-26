@@ -31,6 +31,8 @@ typedef _ThreadsC = Void Function(Pointer<Void>, Int32, Int32);
 typedef _ThreadsD = void Function(Pointer<Void>, int, int);
 typedef _BenchC = Pointer<Utf8> Function(Pointer<Void>, Int32, Int32);
 typedef _BenchD = Pointer<Utf8> Function(Pointer<Void>, int, int);
+typedef _DraftC = Int32 Function(Pointer<Void>, Pointer<Utf8>, Int32);
+typedef _DraftD = int Function(Pointer<Void>, Pointer<Utf8>, int);
 
 class _Bindings {
   _Bindings(DynamicLibrary lib)
@@ -48,6 +50,8 @@ class _Bindings {
         stats = lib.lookupFunction<_StrOfHandleC, _StrOfHandleC>('llmb_stats'),
         bench = lib.lookupFunction<_BenchC, _BenchD>('llmb_bench'),
         abort = lib.lookupFunction<_VoidOfHandleC, _VoidOfHandleD>('llmb_abort'),
+        loadDraft = lib.lookupFunction<_DraftC, _DraftD>('llmb_load_draft'),
+        unloadDraft = lib.lookupFunction<_VoidOfHandleC, _VoidOfHandleD>('llmb_unload_draft'),
         free = lib.lookupFunction<_VoidOfHandleC, _VoidOfHandleD>('llmb_free');
 
   static _Bindings open() => _Bindings(DynamicLibrary.open('libllm_bridge.so'));
@@ -66,6 +70,8 @@ class _Bindings {
   final _StrOfHandleC stats;
   final _BenchD bench;
   final _VoidOfHandleD abort;
+  final _DraftD loadDraft;
+  final _VoidOfHandleD unloadDraft;
   final _VoidOfHandleD free;
 }
 
@@ -176,6 +182,7 @@ class LlmEngine {
   String _info = '';
 
   bool get isLoaded => _handle != 0;
+  bool draftLoaded = false;
   bool get isLoading => _loading;
   bool get isGenerating => _active != null;
   bool get isBusy => _busy > 0;
@@ -302,9 +309,29 @@ class LlmEngine {
     if (_toWorker == null || isGenerating) return;
     _abortNative(); // stop a running prefill
     _handle = 0;
+    draftLoaded = false;
     _info = '';
     await _request({'cmd': 'unload'});
   }
+
+  /// Speculative decoding with a draft model (Gemma 4 assistant).
+  Future<void> loadDraft(String path, int nDraft) async {
+    if (!isLoaded) throw LlmException('Модель не загружена');
+    if (isGenerating) throw LlmException('Модель занята ответом');
+    draftLoaded = false;
+    final r = await _request({'cmd': 'draft', 'path': path, 'n': nDraft});
+    if ((r['rc'] as int) != 0) throw LlmException(r['error'] as String);
+    draftLoaded = true;
+  }
+
+  Future<void> unloadDraft() async {
+    if (!isLoaded || !draftLoaded) return;
+    draftLoaded = false;
+    await _request({'cmd': 'undraft'});
+  }
+
+  /// Stops a running speed measurement or prefill.
+  void cancelWork() => _abortNative();
 
   void setThreads(int threads) {
     if (!isLoaded) return;
@@ -471,6 +498,20 @@ void _llmWorker(SendPort toMain) {
       case 'unload':
         freeModel();
         toMain.send({'type': 'unloaded', 'id': id});
+
+      case 'draft':
+        if (handle == nullptr) {
+          toMain.send({'type': 'draft', 'id': id, 'rc': -1, 'error': 'Модель не загружена'});
+          return;
+        }
+        final p = (m['path'] as String).toNativeUtf8();
+        final rc = lib.loadDraft(handle, p, m['n'] as int);
+        malloc.free(p);
+        toMain.send({'type': 'draft', 'id': id, 'rc': rc, 'error': rc == 0 ? '' : _str(lib.lastError())});
+
+      case 'undraft':
+        if (handle != nullptr) lib.unloadDraft(handle);
+        toMain.send({'type': 'undraft', 'id': id});
 
       case 'threads':
         if (handle != nullptr) {

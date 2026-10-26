@@ -214,9 +214,10 @@ class MainActivity : FlutterActivity() {
             "copyModel" -> {
                 val uri = Uri.parse(call.argument<String>("uri")!!)
                 val name = call.argument<String>("name") ?: "model.gguf"
+                val folder = call.argument<String>("folder") ?: "llm"
                 io.execute {
                     try {
-                        val path = copyModel(uri, name)
+                        val path = copyModel(uri, name, folder)
                         main.post { result.success(path) }
                     } catch (e: Exception) {
                         main.post { result.error("copy", e.message ?: e.toString(), null) }
@@ -326,7 +327,17 @@ class MainActivity : FlutterActivity() {
             "availRamMb" to (mem.availMem / (1024 * 1024)),
             "cpus" to Runtime.getRuntime().availableProcessors(),
             "freeStorageMb" to (android.os.StatFs(filesDir.path).availableBytes / (1024 * 1024)),
+            "versionName" to packageVersion().first,
+            "versionCode" to packageVersion().second,
         )
+    }
+
+    private fun packageVersion(): Pair<String, Long> = try {
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        val code = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
+        Pair(pi.versionName ?: "", code)
+    } catch (_: Exception) {
+        Pair("", 0L)
     }
 
     private fun hasMic(): Boolean =
@@ -374,9 +385,9 @@ class MainActivity : FlutterActivity() {
      * Copies the model into the app's private storage: reading it from there is
      * many times faster than through the shared-storage (Download) layer.
      */
-    private fun copyModel(uri: Uri, name: String): String {
+    private fun copyModel(uri: Uri, name: String, folder: String): String {
         copyCancelled = false
-        val dir = java.io.File(filesDir, "llm").apply { mkdirs() }
+        val dir = java.io.File(filesDir, if (folder == "draft") "draft" else "llm").apply { mkdirs() }
         val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "model.gguf" }
         val target = java.io.File(dir, safeName)
         val part = java.io.File(dir, "$safeName.part")

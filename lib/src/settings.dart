@@ -36,6 +36,14 @@ class AppSettings {
   int historyTurns = 4;
   String systemPrompt = defaultSystemPrompt;
 
+  // Speculative decoding: draft model (Gemma 4 assistant) copied into app storage
+  String? draftPath;
+  String? draftName;
+  bool useDraft = true;
+  int draftTokens = 2;
+
+  int lastSeenBuild = 0; // for the "what's new" window
+
   // Speech
   String voice = 'piper'; // 'piper' (built in) or 'system'
   double speechRate = 1.0;
@@ -75,6 +83,11 @@ class AppSettings {
         'maxTokens': maxTokens,
         'historyTurns': historyTurns,
         'systemPrompt': systemPrompt,
+        'draftPath': draftPath,
+        'draftName': draftName,
+        'useDraft': useDraft,
+        'draftTokens': draftTokens,
+        'lastSeenBuild': lastSeenBuild,
         'voice': voice,
         'speechRate': speechRate,
         'endSilence': endSilence,
@@ -104,6 +117,11 @@ class AppSettings {
     maxTokens = get<int>('maxTokens') ?? maxTokens;
     historyTurns = get<int>('historyTurns') ?? historyTurns;
     systemPrompt = get<String>('systemPrompt') ?? systemPrompt;
+    draftPath = get<String>('draftPath');
+    draftName = get<String>('draftName');
+    useDraft = get<bool>('useDraft') ?? useDraft;
+    draftTokens = get<int>('draftTokens') ?? draftTokens;
+    lastSeenBuild = get<int>('lastSeenBuild') ?? lastSeenBuild;
     voice = get<String>('voice') ?? voice;
     speechRate = get<double>('speechRate') ?? speechRate;
     endSilence = get<double>('endSilence') ?? endSilence;

@@ -3,6 +3,9 @@
 #include "llm_bridge.h"
 
 #include "chat.h"
+#include "common.h"
+#include "sampling.h"
+#include "speculative.h"
 #include "ggml-backend.h"
 #include "llama.h"
 
@@ -20,6 +23,9 @@
 
 #include <sys/resource.h>
 #include <unistd.h>
+
+// Exported by libllama (declared in llama.cpp's internal src/llama-ext.h).
+LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -136,6 +142,16 @@ struct run_stats {
 };
 
 struct llmb_ctx {
+    // speculative decoding with a draft model (Gemma 4 assistant, MTP)
+    llama_model *              dft_model = nullptr;
+    llama_context *            dft_ctx   = nullptr;
+    common_speculative *       spec      = nullptr;
+    common_sampler *           csmpl     = nullptr;   // sampler used in speculative mode
+    llama_token                id_last   = LLAMA_TOKEN_NULL; // sampled, not yet in the KV cache
+    int32_t                    n_draft_max = 3;
+    int32_t                    n_drafted   = 0;
+    int32_t                    n_accepted  = 0;
+
     llama_model *              model = nullptr;
     llama_context *            ctx   = nullptr;
     const llama_vocab *        vocab = nullptr;
@@ -177,6 +193,10 @@ void free_ctx(llmb_ctx * h) {
     if (h == nullptr) {
         return;
     }
+    if (h->spec)  common_speculative_free(h->spec);
+    if (h->csmpl) common_sampler_free(h->csmpl);
+    if (h->dft_ctx)   llama_free(h->dft_ctx);
+    if (h->dft_model) llama_model_free(h->dft_model);
     if (h->smpl)  llama_sampler_free(h->smpl);
     if (h->batch) llama_batch_ext_free(h->batch);
     if (h->ctx)   llama_free(h->ctx);
@@ -253,6 +273,18 @@ std::vector<llama_token> tokenize(const llama_vocab * vocab, const std::string &
 // Evaluates one token batch on seq 0 starting at position `pos0`.
 // Returns llama_process() result.
 int32_t eval_tokens(llmb_ctx * h, const llama_token * tokens, int32_t n, llama_pos pos0, bool want_logits) {
+    if (h->spec) {
+        // the draft model reads the target's hidden states of every evaluated token
+        common_batch b(h->ctx);
+        for (int32_t i = 0; i < n; ++i) {
+            b.add(tokens[i], pos0 + i, 0, want_logits && i == n - 1);
+        }
+        const int32_t ret = llama_process(h->ctx, LLAMA_PROCESS_TYPE_DECODE, b.get());
+        if (ret == 0 && !common_speculative_process(h->spec, b)) {
+            return -200;
+        }
+        return ret;
+    }
     llama_batch_ext_clear(h->batch);
     int32_t last_idx = -1;
     for (int32_t i = 0; i < n; ++i) {
@@ -270,9 +302,23 @@ int32_t eval_tokens(llmb_ctx * h, const llama_token * tokens, int32_t n, llama_p
     return llama_process(h->ctx, LLAMA_PROCESS_TYPE_DECODE, h->batch);
 }
 
+// Draft context memory (when it is not shared with the target).
+llama_memory_t draft_memory(llmb_ctx * h) {
+    if (h->dft_ctx == nullptr) return nullptr;
+    llama_memory_t m = llama_get_memory(h->dft_ctx);
+    return m == llama_get_memory(h->ctx) ? nullptr : m;
+}
+
 void reset_memory(llmb_ctx * h) {
     llama_memory_clear(llama_get_memory(h->ctx), false);
+    if (llama_memory_t m = draft_memory(h)) llama_memory_clear(m, false);
     h->cache.clear();
+}
+
+void trim_draft(llmb_ctx * h, size_t n) {
+    if (llama_memory_t m = draft_memory(h)) {
+        if (!llama_memory_seq_rm(m, 0, static_cast<llama_pos>(n), -1)) llama_memory_clear(m, false);
+    }
 }
 
 // After a failed/aborted decode: keep what was evaluated successfully.
@@ -281,6 +327,7 @@ void trim_memory_to_cache(llmb_ctx * h) {
     if (h->cache.empty() || !llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(h->cache.size()), -1)) {
         reset_memory(h);
     }
+    trim_draft(h, h->cache.size());
 }
 
 // Makes the KV cache hold exactly `tokens` (reusing the common prefix).
@@ -305,6 +352,7 @@ int32_t sync_cache(llmb_ctx * h, const std::vector<llama_token> & tokens, bool n
             n_keep = 0;
         } else {
             h->cache.resize(n_keep);
+            trim_draft(h, n_keep);
         }
     }
     n_reused = static_cast<int32_t>(n_keep);
@@ -348,6 +396,21 @@ const char * finish(llmb_ctx * h, int32_t reason) {
 }
 
 void build_sampler(llmb_ctx * h, float temperature, float top_p) {
+    if (h->spec) {
+        if (h->csmpl) common_sampler_free(h->csmpl);
+        common_params_sampling sp;
+        sp.temp           = temperature;
+        sp.top_k          = 40;
+        sp.top_p          = top_p > 0.0f && top_p <= 1.0f ? top_p : 0.95f;
+        sp.min_p          = 0.05f;
+        sp.penalty_last_n = 64;
+        sp.penalty_repeat = 1.05f;
+        sp.no_perf        = true;
+        h->csmpl = common_sampler_init(h->model, sp);
+        if (h->csmpl != nullptr) {
+            return;
+        }
+    }
     if (h->smpl) {
         llama_sampler_free(h->smpl);
         h->smpl = nullptr;
@@ -364,6 +427,128 @@ void build_sampler(llmb_ctx * h, float temperature, float top_p) {
     llama_sampler_chain_add(h->smpl, llama_sampler_init_min_p(0.05f, 1));
     llama_sampler_chain_add(h->smpl, llama_sampler_init_temp(temperature));
     llama_sampler_chain_add(h->smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+}
+
+enum emit_result { EMIT_CONTINUE, EMIT_STOP_EOG };
+
+// Appends a generated token to the pending UTF-8 text. Control tokens are
+// hidden; one after visible text ends the answer.
+emit_result emit_token(llmb_ctx * h, llama_token tok) {
+    h->stats.n_gen++;
+    if (llama_vocab_is_control(h->vocab, tok)) {
+        h->stats.n_hidden++;
+        h->hidden_run++;
+        return (h->visible || h->hidden_run >= 8) ? EMIT_STOP_EOG : EMIT_CONTINUE;
+    }
+    h->hidden_run = 0;
+    char buf[256];
+    int32_t n = llama_token_to_piece(h->vocab, tok, buf, sizeof(buf), 0, false);
+    if (n < 0) {
+        std::string big(static_cast<size_t>(-n), '\0');
+        n = llama_token_to_piece(h->vocab, tok, &big[0], -n, 0, false);
+        if (n > 0) h->utf8_pending.append(big.data(), static_cast<size_t>(n));
+    } else if (n > 0) {
+        h->utf8_pending.append(buf, static_cast<size_t>(n));
+    }
+    return EMIT_CONTINUE;
+}
+
+const char * finish(llmb_ctx * h, int32_t reason);
+
+// Moves the complete UTF-8 part of the pending text to h->out.
+const char * flush_text(llmb_ctx * h) {
+    const size_t ok = utf8_complete_prefix(h->utf8_pending);
+    if (ok == 0) return nullptr;
+    h->visible = true;
+    h->out.assign(h->utf8_pending, 0, ok);
+    h->utf8_pending.erase(0, ok);
+    return h->out.c_str();
+}
+
+// One step of speculative decoding: the draft model proposes a few tokens,
+// the target model checks them in one batch and keeps the ones it agrees with.
+const char * spec_step(llmb_ctx * h) {
+    const int32_t n_ctx = static_cast<int32_t>(llama_n_ctx(h->ctx));
+    llama_memory_t mem = llama_get_memory(h->ctx);
+
+    if (h->abort_flag) return finish(h, STOP_ABORTED);
+
+    // First token of the answer: logits are there from the prompt.
+    if (h->id_last == LLAMA_TOKEN_NULL) {
+        const llama_token tok = common_sampler_sample(h->csmpl, h->ctx, -1);
+        common_sampler_accept(h->csmpl, tok, true);
+        if (h->stats.first_ms < 0) h->stats.first_ms = ms_since(h->t_start);
+        if (llama_vocab_is_eog(h->vocab, tok)) return finish(h, STOP_EOG);
+        h->id_last = tok;
+        if (emit_token(h, tok) == EMIT_STOP_EOG) { h->id_last = LLAMA_TOKEN_NULL; return finish(h, STOP_EOG); }
+        if (const char * t = flush_text(h)) return t;
+        return h->out.assign(""), h->out.c_str();
+    }
+
+    if (h->stats.n_gen >= h->max_tokens) return finish(h, STOP_MAX);
+    const int32_t n_past = static_cast<int32_t>(h->cache.size());
+    if (n_past + 2 >= n_ctx) return finish(h, STOP_CTX_FULL);
+
+    llama_tokens draft;
+    int32_t n_draft_max = std::min({h->n_draft_max, n_ctx - n_past - 2, h->max_tokens - h->stats.n_gen - 1});
+    if (n_draft_max > 0) {
+        common_speculative_get_draft_params(h->spec, 0) = {
+            /* .drafting = */ true,
+            /* .n_max    = */ n_draft_max,
+            /* .pos0     = */ n_past,
+            /* .id_last  = */ h->id_last,
+            /* .prompt   = */ &h->cache,
+            /* .result   = */ &draft,
+        };
+        common_speculative_draft(h->spec);
+        if (static_cast<int32_t>(draft.size()) > n_draft_max) draft.resize(n_draft_max);
+        trim_draft(h, n_past);
+    }
+
+    common_batch b(h->ctx);
+    b.add(h->id_last, n_past, 0, true);
+    for (size_t i = 0; i < draft.size(); ++i) {
+        b.add(draft[i], n_past + 1 + static_cast<llama_pos>(i), 0, true);
+    }
+    const int32_t ret = llama_process(h->ctx, LLAMA_PROCESS_TYPE_DECODE, b.get());
+    if (ret != 0 || !common_speculative_process(h->spec, b)) {
+        llama_memory_seq_rm(mem, 0, n_past, -1);
+        trim_draft(h, n_past);
+        if (!h->abort_flag) set_error("Ошибка генерации (код " + std::to_string(ret) + "). " + log_tail());
+        h->id_last = LLAMA_TOKEN_NULL;
+        return finish(h, h->abort_flag ? STOP_ABORTED : STOP_ERROR);
+    }
+
+    const std::vector<llama_token> ids = common_sampler_sample_and_accept_n(h->csmpl, h->ctx, draft);
+    common_speculative_accept(h->spec, 0, static_cast<uint16_t>(ids.size() - 1));
+    h->n_drafted  += static_cast<int32_t>(draft.size());
+    h->n_accepted += static_cast<int32_t>(ids.size()) - 1;
+
+    // KV now holds id_last + the accepted part of the draft.
+    h->cache.push_back(h->id_last);
+    for (size_t i = 0; i + 1 < ids.size(); ++i) h->cache.push_back(ids[i]);
+    llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(h->cache.size()), -1);
+    trim_draft(h, h->cache.size());
+    h->id_last = ids.back();
+
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const llama_token tok = ids[i];
+        if (llama_vocab_is_eog(h->vocab, tok)) {
+            h->id_last = LLAMA_TOKEN_NULL;
+            return finish(h, STOP_EOG);
+        }
+        if (emit_token(h, tok) == EMIT_STOP_EOG) {
+            h->id_last = LLAMA_TOKEN_NULL;
+            return finish(h, STOP_EOG);
+        }
+        if (h->stats.n_gen >= h->max_tokens) {
+            h->id_last = LLAMA_TOKEN_NULL;
+            return finish(h, STOP_MAX);
+        }
+    }
+    if (const char * t = flush_text(h)) return t;
+    h->out.clear();
+    return h->out.c_str();
 }
 
 std::string json_escape(const std::string & s) {
@@ -566,6 +751,7 @@ void llmb_set_threads(void * handle, int32_t n_threads, int32_t n_threads_batch)
     h->n_threads       = std::max(1, n_threads);
     h->n_threads_batch = std::max(1, n_threads_batch > 0 ? n_threads_batch : n_threads);
     llama_set_n_threads(h->ctx, h->n_threads, h->n_threads_batch);
+    if (h->dft_ctx) llama_set_n_threads(h->dft_ctx, h->n_threads, h->n_threads_batch);
 }
 
 const char * llmb_render(void * handle, const char ** roles, const char ** contents, int32_t n_msgs, bool enable_thinking) {
@@ -677,6 +863,12 @@ int32_t llmb_start(void * handle, const char ** roles, const char ** contents, i
     }
 
     build_sampler(h, temperature, top_p);
+    h->id_last    = LLAMA_TOKEN_NULL;
+    h->n_drafted  = 0;
+    h->n_accepted = 0;
+    if (h->spec && h->csmpl) {
+        common_speculative_begin(h->spec, 0, h->cache);
+    }
     h->generating = true;
     h->t_gen = clock_type::now();
     return 0;
@@ -686,6 +878,9 @@ const char * llmb_next(void * handle) {
     auto * h = static_cast<llmb_ctx *>(handle);
     if (h == nullptr || !h->generating) {
         return nullptr;
+    }
+    if (h->spec && h->csmpl) {
+        return spec_step(h);
     }
     const int32_t n_ctx = static_cast<int32_t>(llama_n_ctx(h->ctx));
 
@@ -775,10 +970,12 @@ const char * llmb_stats(void * handle) {
     snprintf(buf, sizeof(buf),
              "{\"prompt\":%d,\"reused\":%d,\"prompt_ms\":%.1f,\"first_ms\":%.1f,"
              "\"gen\":%d,\"hidden\":%d,\"gen_ms\":%.1f,\"majflt\":%ld,"
-             "\"threads\":%d,\"threads_batch\":%d,\"stop\":%d}",
+             "\"threads\":%d,\"threads_batch\":%d,\"stop\":%d,\"spec\":%d,"
+             "\"drafted\":%d,\"accepted\":%d}",
              h->stats.n_prompt, h->stats.n_reused, h->stats.prompt_ms, h->stats.first_ms,
              h->stats.n_gen, h->stats.n_hidden, h->stats.gen_ms, h->stats.majflt,
-             h->n_threads, h->n_threads_batch, h->stop);
+             h->n_threads, h->n_threads_batch, h->stop, h->spec ? 1 : 0,
+             h->n_drafted, h->n_accepted);
     h->json = buf;
     return h->json.c_str();
 }
@@ -834,6 +1031,115 @@ const char * llmb_bench(void * handle, int32_t n_prompt, int32_t n_gen) {
              pp_ms, tg_ms, faults, h->n_threads);
     h->json = buf;
     return h->json.c_str();
+}
+
+int32_t llmb_load_draft(void * handle, const char * path, int32_t n_draft) {
+    auto * h = static_cast<llmb_ctx *>(handle);
+    if (h == nullptr || h->generating) return -1;
+    clear_error();
+    llmb_unload_draft(handle);
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    h->dft_model = llama_model_load_from_file(path, mp);
+    if (h->dft_model == nullptr) {
+        set_error("Не удалось загрузить модель-помощник. " + log_tail());
+        return -2;
+    }
+
+    // The published helper is bf16. On CPU it is slower than no helper at
+    // all; Q8_0 is ~1.2x faster than the main model alone (bench, ARM).
+    // Convert once, in place, and load the converted file.
+    const llama_ftype ft = llama_model_ftype(h->dft_model);
+    if (ft == LLAMA_FTYPE_MOSTLY_BF16 || ft == LLAMA_FTYPE_MOSTLY_F16 || ft == LLAMA_FTYPE_ALL_F32) {
+        llama_model_free(h->dft_model);
+        h->dft_model = nullptr;
+        const std::string tmp = std::string(path) + ".q8_0.tmp";
+        llama_model_quantize_params qp = llama_model_quantize_default_params();
+        qp.ftype   = LLAMA_FTYPE_MOSTLY_Q8_0;
+        qp.nthread = std::max(1, h->n_threads_batch);
+        uint32_t qrc = 1;
+        try {
+            qrc = llama_model_quantize(path, tmp.c_str(), &qp);
+        } catch (const std::exception & e) {
+            set_error(std::string("Сжатие модели-помощника: ") + e.what());
+        }
+        if (qrc != 0 || std::rename(tmp.c_str(), path) != 0) {
+            std::remove(tmp.c_str());
+            if (g_error.empty()) set_error("Не удалось сжать модель-помощник до Q8_0. " + log_tail());
+            return -6;
+        }
+        h->dft_model = llama_model_load_from_file(path, mp);
+        if (h->dft_model == nullptr) {
+            set_error("Не удалось загрузить сжатую модель-помощник. " + log_tail());
+            return -2;
+        }
+    }
+    if (!common_speculative_are_compatible(h->model, h->dft_model)) {
+        set_error("Модель-помощник не подходит к основной модели (другой словарь)");
+        llmb_unload_draft(handle);
+        return -3;
+    }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.ctx_type              = LLAMA_CONTEXT_TYPE_MTP;
+    cp.n_ctx                 = llama_n_ctx(h->ctx);
+    cp.n_batch               = llama_n_batch(h->ctx);
+    cp.n_ubatch              = 512;
+    cp.n_seq_max             = 1;
+    cp.n_rs_seq              = 0;
+    cp.n_outputs_max         = 1;
+    cp.n_outputs_max_per_seq = 1;
+    cp.n_threads             = h->n_threads;
+    cp.n_threads_batch       = h->n_threads_batch;
+    cp.swa_full              = true;
+    cp.ctx_other             = h->ctx;
+    try {
+        h->dft_ctx = llama_init_from_model(h->dft_model, cp);
+    } catch (const std::exception & e) {
+        set_error(std::string("Модель-помощник: ") + e.what());
+    }
+    if (h->dft_ctx == nullptr) {
+        if (g_error.empty()) set_error("Модель-помощник не подходит (нужен Gemma 4 assistant). " + log_tail());
+        llmb_unload_draft(handle);
+        return -4;
+    }
+
+    common_params_speculative sp;
+    sp.types            = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    sp.draft.n_max      = std::max(1, n_draft);
+    sp.draft.n_min      = 0;
+    sp.draft.backend_sampling = false;
+    sp.draft.ctx_tgt    = h->ctx;
+    sp.draft.ctx_dft    = h->dft_ctx;
+    try {
+        h->spec = common_speculative_init(sp, 1);
+    } catch (const std::exception & e) {
+        set_error(std::string("Ускоритель: ") + e.what());
+    }
+    if (h->spec == nullptr) {
+        if (g_error.empty()) set_error("Не удалось включить ускоритель");
+        llmb_unload_draft(handle);
+        return -5;
+    }
+    h->n_draft_max = std::max(1, n_draft);
+    // The draft needs the target's hidden states for the tokens already in the
+    // cache: start from an empty cache so the next prompt is evaluated again.
+    reset_memory(h);
+    return 0;
+}
+
+void llmb_unload_draft(void * handle) {
+    auto * h = static_cast<llmb_ctx *>(handle);
+    if (h == nullptr || h->generating) return;
+    if (h->spec)  { common_speculative_free(h->spec); h->spec = nullptr; }
+    if (h->csmpl) { common_sampler_free(h->csmpl); h->csmpl = nullptr; }
+    if (h->dft_ctx)   { llama_free(h->dft_ctx); h->dft_ctx = nullptr; }
+    if (h->dft_model) { llama_model_free(h->dft_model); h->dft_model = nullptr; }
+    if (h->ctx) {
+        llama_set_embeddings_nextn(h->ctx, false, false);
+        reset_memory(h);
+    }
 }
 
 void llmb_abort(void * handle) {

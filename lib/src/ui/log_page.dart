@@ -30,7 +30,7 @@ class LogPage extends StatelessWidget {
         ),
         body: log.lines.isEmpty
             ? const Center(child: Text('Пока пусто'))
-            : ListView.builder(
+            : SafeArea(top: false, child: ListView.builder(
                 padding: const EdgeInsets.all(12),
                 itemCount: log.lines.length,
                 itemBuilder: (context, i) => Padding(
@@ -40,7 +40,7 @@ class LogPage extends StatelessWidget {
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                   ),
                 ),
-              ),
+              )),
       ),
     );
   }

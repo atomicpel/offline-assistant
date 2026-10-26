@@ -56,8 +56,8 @@ class NativeApi {
   Future<int> openModelFd(String uri) async => (await _call<int>('openModelFd', {'uri': uri}))!;
 
   /// Copies the model into the app's private storage; progress comes as 'copy' events.
-  Future<String> copyModel(String uri, String name) async =>
-      (await _call<String>('copyModel', {'uri': uri, 'name': name}))!;
+  Future<String> copyModel(String uri, String name, {String folder = 'llm'}) async =>
+      (await _call<String>('copyModel', {'uri': uri, 'name': name, 'folder': folder}))!;
 
   Future<void> cancelCopy() => _call<void>('cancelCopy');
 

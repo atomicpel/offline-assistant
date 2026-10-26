@@ -49,7 +49,8 @@ static const char * SYSTEM =
 
 static void ask(void * h, const char ** roles, const char ** contents, int n, char * answer, size_t cap) {
     double t0 = now_ms();
-    int rc = llmb_start(h, roles, contents, n, 0.6f, 0.95f, 300, false);
+    const char * te = getenv("TEMP");
+    int rc = llmb_start(h, roles, contents, n, te ? (float) atof(te) : 0.6f, 0.95f, 300, false);
     if (rc != 0) {
         printf("  start rc=%d err=%s\n", rc, llmb_last_error());
         answer[0] = 0;
@@ -128,6 +129,28 @@ int main(int argc, char ** argv) {
     np = llmb_prefill(h, roles, contents, 3, false);
     printf("\n== prefill history after the answer: %d tokens in %.0f ms; follow-up question\n", np, now_ms() - t0);
     ask(h, roles, contents, 4, a2, sizeof a2);
+
+    const char * draft = getenv("DRAFT");
+    if (draft && draft[0]) {
+        for (int n_draft = 2; n_draft <= 4; n_draft++) {
+            t0 = now_ms();
+            int rc = llmb_load_draft(h, draft, n_draft);
+            printf("\n== speculative decoding, draft %d tokens: load rc=%d in %.0f ms %s\n", n_draft, rc, now_ms() - t0, rc ? llmb_last_error() : "");
+            if (rc != 0) break;
+            contents[2] = NULL;
+            np = llmb_prefill(h, roles, contents, 1, false);
+            printf("  prefill %d tokens\n", np);
+            ask(h, roles, contents, 2, a1, sizeof a1);
+            contents[2] = a1;
+            llmb_prefill(h, roles, contents, 3, false);
+            ask(h, roles, contents, 4, a2, sizeof a2);
+            const char * long_q[] = {SYSTEM, "Расскажи подробно, как устроена радуга и почему она появляется после дождя."};
+            ask(h, roles, long_q, 2, a2, sizeof a2);
+        }
+        llmb_unload_draft(h);
+        printf("\n== after unloading the draft\n");
+        ask(h, roles, contents, 2, a1, sizeof a1);
+    }
 
     printf("\nrss %ld MB\n", rss_mb());
     llmb_free(h);

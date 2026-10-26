@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'app_log.dart';
+import 'changelog.dart';
 import 'llm/cpu_info.dart';
 import 'llm/llm_engine.dart';
 import 'native_api.dart';
@@ -62,6 +63,9 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
   final CpuInfo cpu = CpuInfo.detect();
   List<LlmBench> speedResults = const [];
   bool speedTesting = false;
+  bool _speedCancel = false;
+  String? draftError;
+  bool draftLoading = false;
   double? copyProgress; // copying the model into the app's storage
   String? memoryWarning;
 
@@ -159,6 +163,120 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
             '(${(total / 1024).toStringAsFixed(1)} ГБ): ответы будут медленными, лучше модель поменьше.'
         : null;
     if (memoryWarning != null) logMsg(memoryWarning!);
+  }
+
+  Future<void> _afterLoad() async {
+    await _loadDraft();
+    await warmUp();
+  }
+
+  bool get draftAvailable {
+    final p = settings.draftPath;
+    return p != null && File(p).existsSync();
+  }
+
+  /// Loads the speculative decoding helper model if it is chosen and enabled.
+  Future<void> _loadDraft() async {
+    draftError = null;
+    if (!llm.isLoaded) return;
+    if (!settings.useDraft || !draftAvailable) {
+      await llm.unloadDraft();
+      notifyListeners();
+      return;
+    }
+    draftLoading = true;
+    notifyListeners();
+    final sw = Stopwatch()..start();
+    try {
+      await llm.loadDraft(settings.draftPath!, settings.draftTokens);
+      logMsg('Ускоритель включён: ${settings.draftName}, угадывает по ${settings.draftTokens} '
+          'ток., загружен за ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} с');
+    } catch (e) {
+      draftError = _message(e);
+      logMsg('Ускоритель: $draftError');
+    } finally {
+      draftLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> pickDraft() async {
+    final r = await native.pickModel();
+    if (r == null) return;
+    final name = (r['name'] as String?) ?? '';
+    if (!name.toLowerCase().endsWith('.gguf')) {
+      draftError = 'Нужен файл .gguf';
+      notifyListeners();
+      return;
+    }
+    draftLoading = true;
+    draftError = null;
+    notifyListeners();
+    try {
+      final path = await native.copyModel(r['uri'] as String, name, folder: 'draft');
+      settings
+        ..draftPath = path
+        ..draftName = name
+        ..useDraft = true;
+      await settings.save();
+    } catch (e) {
+      draftError = _message(e);
+      draftLoading = false;
+      notifyListeners();
+      return;
+    }
+    await _reloadDraft();
+  }
+
+  Future<void> setUseDraft(bool value) async {
+    settings.useDraft = value;
+    await settings.save();
+    await _reloadDraft();
+  }
+
+  Future<void> setDraftTokens(int n) async {
+    settings.draftTokens = n;
+    await settings.save();
+    await _reloadDraft();
+  }
+
+  Future<void> removeDraft() async {
+    final p = settings.draftPath;
+    settings
+      ..draftPath = null
+      ..draftName = null;
+    await settings.save();
+    await _reloadDraft();
+    if (p != null) await native.deleteFile(p);
+  }
+
+  Future<void> _reloadDraft() async {
+    if (busy || state == AssistantState.listening) await stopAll();
+    final running = _warming;
+    if (running != null) await running;
+    await _loadDraft();
+    await warmUp();
+  }
+
+  // ---- what's new -------------------------------------------------------------
+
+  int get buildNumber => (device['versionCode'] as num?)?.toInt() ?? 0;
+  String get versionName => (device['versionName'] as String?) ?? '';
+
+  /// Changelog entries the user has not seen yet (empty right after a fresh install).
+  List<ChangelogEntry> unseenChangelog() {
+    if (!settingsLoaded || buildNumber == 0) return const [];
+    final seen = settings.lastSeenBuild;
+    if (seen >= buildNumber) return const [];
+    final entries = changelog.where((e) => e.build > seen && e.build <= buildNumber).toList();
+    if (entries.isEmpty && seen == 0) return const [];
+    return entries.isEmpty ? changelog.take(1).toList() : entries;
+  }
+
+  Future<void> markChangelogSeen() async {
+    if (!settingsLoaded || buildNumber == 0) return;
+    settings.lastSeenBuild = buildNumber;
+    await settings.save();
   }
 
   /// System prompt + history, without the next question.
@@ -332,7 +450,7 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
       logMsg('Модель загружена за ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} с '
           '(${local == null ? 'из выбранного файла' : 'из памяти приложения'}, потоков $threadCount): $info');
       _checkMemory();
-      unawaited(warmUp());
+      unawaited(_afterLoad());
     } catch (e) {
       llmError = _message(e);
       logMsg('Ошибка загрузки модели: $llmError');
@@ -709,6 +827,8 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     entry.meta = [
       if (firstTokenMs != null) 'первые слова через ${(firstTokenMs / 1000).toStringAsFixed(1)} с',
       if (nGen > 1 && genMs > 0) '${(nGen * 1000 / genMs).toStringAsFixed(1)} ток/с',
+      if (((st['drafted'] as num?) ?? 0) > 0)
+        'угадано ${(100 * (st['accepted'] as num) / (st['drafted'] as num)).round()}%',
       'всего ${(total / 1000).toStringAsFixed(1)} с',
     ].join(' · ');
     logMsg('Ответ: ${entry.meta}; запрос $promptTokens ток., из кэша $reused, '
@@ -717,6 +837,7 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
         'сгенерировано $nGen ток. за ${(genMs / 1000).toStringAsFixed(1)} с'
         '${(st['hidden'] as num? ?? 0) > 0 ? ', служебных ${st['hidden']}' : ''}; '
         'потоков ${st['threads'] ?? threadCount}; чтений с диска ${st['majflt'] ?? '?'}; '
+        '${(st['spec'] ?? 0) == 1 ? 'ускоритель: угадано ${st['accepted']} из ${st['drafted']}; ' : ''}'
         'окончание: ${result?.stop.name ?? '?'}');
     notifyListeners();
     unawaited(warmUp()); // prepare the history for the next question while speaking
@@ -811,17 +932,25 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     final running = _warming;
     if (running != null) await running;
     speedTesting = true;
+    _speedCancel = false;
     speedResults = const [];
     notifyListeners();
     final results = <LlmBench>[];
     try {
       for (final t in cpu.candidates) {
+        if (_speedCancel) break;
         final r = await llm.bench(t);
+        if (_speedCancel) break;
         results.add(r);
         speedResults = List.unmodifiable(results);
         logMsg('Тест скорости: потоков $t — чтение ${r.prompt.toStringAsFixed(1)} ток/с, '
             'ответ ${r.gen.toStringAsFixed(1)} ток/с, чтений с диска ${r.majflt}');
         notifyListeners();
+      }
+      if (_speedCancel || results.isEmpty) {
+        logMsg('Тест скорости остановлен');
+        llm.setThreads(threadCount);
+        return;
       }
       results.sort((a, b) => a.exchangeSeconds.compareTo(b.exchangeSeconds));
       final best = results.first.threads;
@@ -830,13 +959,20 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
       llm.setThreads(best);
       logMsg('Тест скорости: выбрано потоков $best');
     } catch (e) {
-      logMsg('Тест скорости: ${_message(e)}');
+      logMsg(_speedCancel ? 'Тест скорости остановлен' : 'Тест скорости: ${_message(e)}');
       llm.setThreads(threadCount);
     } finally {
       speedTesting = false;
       notifyListeners();
     }
     unawaited(warmUp()); // the test cleared the cache
+  }
+
+  void cancelSpeedTest() {
+    if (!speedTesting) return;
+    _speedCancel = true;
+    llm.cancelWork();
+    notifyListeners();
   }
 
   /// Copies the selected model into the app's private storage (loads much faster).

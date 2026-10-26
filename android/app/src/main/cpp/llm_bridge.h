@@ -92,6 +92,12 @@ const char * llmb_render(void * handle,
                          const char ** roles, const char ** contents, int32_t n_msgs,
                          bool enable_thinking);
 
+// Speculative decoding: loads a draft model (Gemma 4 assistant / MTP) that
+// proposes n_draft tokens per step for the main model to check in one pass.
+// Returns 0 on success; the KV cache is cleared. See llmb_last_error().
+int32_t llmb_load_draft(void * handle, const char * path, int32_t n_draft);
+void    llmb_unload_draft(void * handle);
+
 void llmb_free(void * handle);
 
 #ifdef __cplusplus

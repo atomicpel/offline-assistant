@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../assistant.dart';
 import 'settings_page.dart';
+import 'whats_new.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key, required this.assistant});
@@ -24,14 +25,29 @@ class _HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     a.addListener(_autoScroll);
+    a.addListener(_maybeShowWhatsNew);
   }
 
   @override
   void dispose() {
     a.removeListener(_autoScroll);
+    a.removeListener(_maybeShowWhatsNew);
     _scroll.dispose();
     _input.dispose();
     super.dispose();
+  }
+
+  bool _whatsNewShown = false;
+
+  void _maybeShowWhatsNew() {
+    if (_whatsNewShown || a.state == AssistantState.starting || !a.settingsLoaded) return;
+    _whatsNewShown = true;
+    final entries = a.unseenChangelog();
+    a.markChangelogSeen();
+    if (entries.isEmpty) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) showWhatsNew(context, entries, a.versionName);
+    });
   }
 
   void _autoScroll() {

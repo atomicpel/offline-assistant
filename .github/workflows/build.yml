@@ -123,7 +123,7 @@ jobs:
           set -o pipefail
           export RELEASE_KEYSTORE="$GITHUB_WORKSPACE/android/keystore/release.jks"
           export RELEASE_KEYSTORE_PASSWORD="$(cat android/keystore/password.txt)"
-          flutter build apk --release --target-platform ${{ matrix.platform }} --build-number "${{ github.run_number }}" 2>&1 | tee report/build.txt
+          flutter build apk --release --target-platform ${{ matrix.platform }} --build-number "${{ github.run_number }}" --build-name "1.0.${{ github.run_number }}" 2>&1 | tee report/build.txt
           ccache -s | tee report/ccache.txt || true
 
       - name: Проверка APK

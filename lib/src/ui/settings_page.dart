@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../assistant.dart';
 import '../settings.dart';
+import '../changelog.dart';
 import 'log_page.dart';
+import 'whats_new.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key, required this.assistant});
@@ -76,7 +78,7 @@ class _SettingsPageState extends State<SettingsPage> {
       animation: a,
       builder: (context, _) => Scaffold(
         appBar: AppBar(title: const Text('Настройки')),
-        body: ListView(
+        body: SafeArea(top: false, child: ListView(
           padding: const EdgeInsets.only(bottom: 32),
           children: [
             const _Header('Нейросеть'),
@@ -126,6 +128,8 @@ class _SettingsPageState extends State<SettingsPage> {
               },
             ),
             _speedTest(theme),
+            const _Header('Ускоритель'),
+            _draftSection(theme),
             if (_needsReload && s.modelUri != null)
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -296,6 +300,12 @@ class _SettingsPageState extends State<SettingsPage> {
 
             const _Header('О приложении'),
             ListTile(
+              leading: const Icon(Icons.new_releases_outlined),
+              title: Text('Версия ${a.versionName.isEmpty ? '?' : a.versionName}'),
+              subtitle: const Text('Что нового'),
+              onTap: () => showWhatsNew(context, changelog, a.versionName),
+            ),
+            ListTile(
               leading: const Icon(Icons.phone_android),
               title: Text('${a.device['device'] ?? ''}'),
               subtitle: Text(
@@ -310,7 +320,7 @@ class _SettingsPageState extends State<SettingsPage> {
               onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const LogPage())),
             ),
           ],
-        ),
+        )),
       ),
     );
   }
@@ -361,6 +371,66 @@ extension on _SettingsPageState {
     );
   }
 
+  Widget _draftSection(ThemeData theme) {
+    final muted = theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Спекулятивное декодирование: маленькая модель-помощник угадывает следующие слова, '
+            'основная проверяет их одной пачкой. Ответ тот же, но быстрее. Нужен файл помощника '
+            'для Gemma 4 E2B: gemma-4-E2B-it-assistant (GGUF, ~170 МБ, например из '
+            'huggingface.co/srmiles/gemma-4-E2B-it-assistant-GGUF). Работает только с Gemma 4 E2B. '
+            'При первом включении файл сжимается до ~100 МБ (несколько секунд) — без этого он '
+            'медленнее, чем вовсе без помощника. В тесте на ARM ускорение около 1,1–1,3 раза; '
+            'смотрите «угадано N%» под ответом: чем выше, тем больше выигрыш.',
+            style: muted,
+          ),
+          const SizedBox(height: 8),
+          if (a.draftAvailable)
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(a.settings.draftName ?? 'Помощник'),
+              subtitle: Text(a.draftLoading
+                  ? 'загружается (в первый раз — сжимается)…'
+                  : a.llm.draftLoaded
+                      ? 'включён'
+                      : (a.settings.useDraft ? 'не загружен' : 'выключен')),
+              value: a.settings.useDraft,
+              onChanged: a.draftLoading || a.llmLoading ? null : (v) => a.setUseDraft(v),
+            ),
+          if (a.draftError != null)
+            Text(a.draftError!, style: TextStyle(color: theme.colorScheme.error)),
+          Wrap(
+            spacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.tonal(
+                onPressed: a.draftLoading || a.llmLoading ? null : a.pickDraft,
+                child: Text(a.draftAvailable ? 'Другой файл' : 'Выбрать помощника'),
+              ),
+              if (a.draftAvailable)
+                TextButton(
+                  onPressed: a.draftLoading ? null : a.removeDraft,
+                  child: const Text('Удалить'),
+                ),
+            ],
+          ),
+          if (a.draftAvailable)
+            _DropdownTile<int>(
+              title: 'Угадывать слов за шаг',
+              subtitle: 'Рекомендуется 2. Больше — выгодно, только если угадано больше 50%',
+              value: a.settings.draftTokens,
+              items: const {2: '2', 3: '3', 4: '4'},
+              onChanged: (v) => a.setDraftTokens(v),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _speedTest(ThemeData theme) {
     final results = a.speedResults;
     final best = results.isEmpty
@@ -373,11 +443,18 @@ extension on _SettingsPageState {
         children: [
           Row(
             children: [
-              FilledButton.tonalIcon(
-                onPressed: a.llmReady && !a.speedTesting && !a.busy ? a.runSpeedTest : null,
-                icon: const Icon(Icons.speed),
-                label: const Text('Тест скорости'),
-              ),
+              if (a.speedTesting)
+                OutlinedButton.icon(
+                  onPressed: a.cancelSpeedTest,
+                  icon: const Icon(Icons.stop_circle_outlined),
+                  label: const Text('Остановить тест'),
+                )
+              else
+                FilledButton.tonalIcon(
+                  onPressed: a.llmReady && !a.busy ? a.runSpeedTest : null,
+                  icon: const Icon(Icons.speed),
+                  label: const Text('Тест скорости'),
+                ),
               const SizedBox(width: 12),
               if (a.speedTesting)
                 const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
