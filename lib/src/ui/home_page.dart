@@ -376,6 +376,14 @@ class _SetupBanner extends StatelessWidget {
         TextButton(onPressed: onOpenSettings, child: const Text('Настройки')),
       ]));
     }
+    if (a.copyProgress != null) {
+      items.add(const Text('Копирую модель в память приложения…'));
+      items.add(Padding(
+        padding: const EdgeInsets.only(top: 6),
+        child: LinearProgressIndicator(value: a.copyProgress! > 0 ? a.copyProgress : null),
+      ));
+    }
+    if (a.memoryWarning != null) items.add(Text(a.memoryWarning!));
     if (items.isEmpty) return const SizedBox.shrink();
     return _card(context, items);
   }

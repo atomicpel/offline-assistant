@@ -63,7 +63,7 @@ replace(
                 arguments += listOf(
                     "-DANDROID_STL=c++_shared",
                     "-DCMAKE_BUILD_TYPE=Release",
-                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",@CCACHE@
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",@CCACHE@@ARM_ARGS@
                 )
             }
         }""",
@@ -76,6 +76,9 @@ ABI = os.environ.get("TARGET_ABI", "arm64-v8a")
 if ABI not in ("arm64-v8a", "x86_64"):
     sys.exit(f"patch_android: unsupported TARGET_ABI {ABI}")
 text = text.replace("@ABI@", ABI)
+# Arm KleidiAI kernels (arm64 only): +20-30% speed for Q4_K/Q6_K/Q4_0 models in
+# tools/bench measurements, same choice as llama.cpp's official Android example.
+text = text.replace("@ARM_ARGS@", '\n                    "-DLLMB_KLEIDIAI=ON",' if ABI == "arm64-v8a" else "")
 
 replace(
     r"(\nandroid\s*\{)",
@@ -103,6 +106,9 @@ replace(
         jniLibs {
             // llama.cpp loads its CPU backends (libggml-cpu-*.so) from the native library folder
             useLegacyPackaging = true
+            // The SVE2 variant (no SME) is slower than the NEON + i8mm one on phone
+            // cores with 128-bit SVE (tools/bench); without it they use android_armv8.6_1.
+            excludes += "**/libggml-cpu-android_armv9.0_1.so"
         }
     }
 

@@ -11,12 +11,14 @@ import 'package:ffi/ffi.dart';
 
 typedef _InitC = Int32 Function(Pointer<Utf8>);
 typedef _InitD = int Function(Pointer<Utf8>);
-typedef _LoadC = Pointer<Void> Function(Pointer<Utf8>, Int32, Int32, Int32);
-typedef _LoadD = Pointer<Void> Function(Pointer<Utf8>, int, int, int);
+typedef _LoadC = Pointer<Void> Function(Pointer<Utf8>, Int32, Int32, Int32, Int32);
+typedef _LoadD = Pointer<Void> Function(Pointer<Utf8>, int, int, int, int);
 typedef _ProgressC = Float Function();
 typedef _ProgressD = double Function();
-typedef _ErrorC = Pointer<Utf8> Function();
+typedef _StrC = Pointer<Utf8> Function();
 typedef _StrOfHandleC = Pointer<Utf8> Function(Pointer<Void>);
+typedef _MsgsC = Int32 Function(Pointer<Void>, Pointer<Pointer<Utf8>>, Pointer<Pointer<Utf8>>, Int32, Bool);
+typedef _MsgsD = int Function(Pointer<Void>, Pointer<Pointer<Utf8>>, Pointer<Pointer<Utf8>>, int, bool);
 typedef _StartC = Int32 Function(
     Pointer<Void>, Pointer<Pointer<Utf8>>, Pointer<Pointer<Utf8>>, Int32, Float, Float, Int32, Bool);
 typedef _StartD = int Function(
@@ -25,37 +27,45 @@ typedef _IntOfHandleC = Int32 Function(Pointer<Void>);
 typedef _IntOfHandleD = int Function(Pointer<Void>);
 typedef _VoidOfHandleC = Void Function(Pointer<Void>);
 typedef _VoidOfHandleD = void Function(Pointer<Void>);
+typedef _ThreadsC = Void Function(Pointer<Void>, Int32, Int32);
+typedef _ThreadsD = void Function(Pointer<Void>, int, int);
+typedef _BenchC = Pointer<Utf8> Function(Pointer<Void>, Int32, Int32);
+typedef _BenchD = Pointer<Utf8> Function(Pointer<Void>, int, int);
 
 class _Bindings {
   _Bindings(DynamicLibrary lib)
       : init = lib.lookupFunction<_InitC, _InitD>('llmb_init'),
-        systemInfo = lib.lookupFunction<_ErrorC, _ErrorC>('llmb_system_info'),
+        systemInfo = lib.lookupFunction<_StrC, _StrC>('llmb_system_info'),
         load = lib.lookupFunction<_LoadC, _LoadD>('llmb_load'),
         loadProgress = lib.lookupFunction<_ProgressC, _ProgressD>('llmb_load_progress'),
-        lastError = lib.lookupFunction<_ErrorC, _ErrorC>('llmb_last_error'),
+        lastError = lib.lookupFunction<_StrC, _StrC>('llmb_last_error'),
         modelInfo = lib.lookupFunction<_StrOfHandleC, _StrOfHandleC>('llmb_model_info'),
+        setThreads = lib.lookupFunction<_ThreadsC, _ThreadsD>('llmb_set_threads'),
+        prefill = lib.lookupFunction<_MsgsC, _MsgsD>('llmb_prefill'),
         start = lib.lookupFunction<_StartC, _StartD>('llmb_start'),
         next = lib.lookupFunction<_StrOfHandleC, _StrOfHandleC>('llmb_next'),
         stopReason = lib.lookupFunction<_IntOfHandleC, _IntOfHandleD>('llmb_stop_reason'),
+        stats = lib.lookupFunction<_StrOfHandleC, _StrOfHandleC>('llmb_stats'),
+        bench = lib.lookupFunction<_BenchC, _BenchD>('llmb_bench'),
         abort = lib.lookupFunction<_VoidOfHandleC, _VoidOfHandleD>('llmb_abort'),
-        promptTokens = lib.lookupFunction<_IntOfHandleC, _IntOfHandleD>('llmb_last_prompt_tokens'),
-        reusedTokens = lib.lookupFunction<_IntOfHandleC, _IntOfHandleD>('llmb_last_reused_tokens'),
         free = lib.lookupFunction<_VoidOfHandleC, _VoidOfHandleD>('llmb_free');
 
   static _Bindings open() => _Bindings(DynamicLibrary.open('libllm_bridge.so'));
 
   final _InitD init;
-  final _ErrorC systemInfo;
+  final _StrC systemInfo;
   final _LoadD load;
   final _ProgressD loadProgress;
-  final _ErrorC lastError;
+  final _StrC lastError;
   final _StrOfHandleC modelInfo;
+  final _ThreadsD setThreads;
+  final _MsgsD prefill;
   final _StartD start;
   final _StrOfHandleC next;
   final _IntOfHandleD stopReason;
+  final _StrOfHandleC stats;
+  final _BenchD bench;
   final _VoidOfHandleD abort;
-  final _IntOfHandleD promptTokens;
-  final _IntOfHandleD reusedTokens;
   final _VoidOfHandleD free;
 }
 
@@ -64,6 +74,15 @@ String _str(Pointer<Utf8> p) {
   final len = p.length;
   if (len == 0) return '';
   return utf8.decode(p.cast<Uint8>().asTypedList(len), allowMalformed: true);
+}
+
+Map<String, dynamic> _json(String s) {
+  if (s.isEmpty) return const {};
+  try {
+    return Map<String, dynamic>.from(jsonDecode(s) as Map);
+  } catch (_) {
+    return const {};
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -96,13 +115,32 @@ class LlmToken extends LlmEvent {
 }
 
 class LlmDone extends LlmEvent {
-  LlmDone(this.stop, this.error, this.code);
+  LlmDone(this.stop, this.error, this.code, [this.stats = const {}]);
 
   final LlmStop stop;
   final String error;
 
   /// Result of llmb_start: 0 ok, -2 conversation too long for the context.
   final int code;
+
+  /// See llmb_stats() in llm_bridge.h.
+  final Map<String, dynamic> stats;
+}
+
+/// Result of a speed measurement.
+class LlmBench {
+  LlmBench(this.threads, this.prompt, this.gen, this.majflt);
+
+  final int threads;
+
+  /// Tokens per second when reading a prompt / when generating.
+  final double prompt;
+  final double gen;
+  final int majflt;
+
+  /// Time for a typical voice exchange: a 40-token question, a 60-token answer.
+  double get exchangeSeconds =>
+      (prompt > 0 ? 40 / prompt : 99) + (gen > 0 ? 60 / gen : 99);
 }
 
 class LlmException implements Exception {
@@ -114,7 +152,8 @@ class LlmException implements Exception {
   String toString() => message;
 }
 
-/// Runs llama.cpp in a background isolate.
+/// Runs llama.cpp in a background isolate. Commands are executed one after
+/// another; the reply to each command arrives through [_pending].
 class LlmEngine {
   LlmEngine() {
     _fromWorker.listen(_onMessage);
@@ -124,19 +163,22 @@ class LlmEngine {
   SendPort? _toWorker;
   final ReceivePort _fromWorker = ReceivePort();
   Completer<void>? _ready;
-  Completer<String>? _loading;
-  Completer<String>? _probe;
-  StreamController<LlmEvent>? _active;
+  final Map<int, Completer<Map>> _pending = {};
   int _requestId = 0;
+
+  StreamController<LlmEvent>? _active;
   int _activeId = -1;
+  bool _loading = false;
+  int _busy = 0; // commands in flight that use the model (prefill, bench)
 
   _Bindings? _local; // for abort / progress from this isolate
   int _handle = 0;
   String _info = '';
 
   bool get isLoaded => _handle != 0;
-  bool get isLoading => _loading != null;
+  bool get isLoading => _loading;
   bool get isGenerating => _active != null;
+  bool get isBusy => _busy > 0;
   String get info => _info;
 
   double get loadProgress {
@@ -163,6 +205,15 @@ class LlmEngine {
     return ready.future;
   }
 
+  Future<Map> _request(Map<String, Object?> msg) async {
+    await _ensureStarted();
+    final id = ++_requestId;
+    final c = Completer<Map>();
+    _pending[id] = c;
+    _toWorker!.send({...msg, 'id': id});
+    return c.future;
+  }
+
   void _onMessage(dynamic msg) {
     if (msg is SendPort) {
       _toWorker = msg;
@@ -170,48 +221,35 @@ class LlmEngine {
       return;
     }
     final m = msg as Map;
+    final id = m['id'] as int?;
     switch (m['type']) {
-      case 'probe':
-        final p = _probe;
-        _probe = null;
-        p?.complete(m['info'] as String);
-      case 'loaded':
-        _handle = m['handle'] as int;
-        _info = m['info'] as String;
-        final c = _loading;
-        _loading = null;
-        c?.complete(_info);
-      case 'loadError':
-        _handle = 0;
-        final c = _loading;
-        _loading = null;
-        c?.completeError(LlmException(m['error'] as String));
       case 'started':
-        if (m['id'] == _activeId) {
+        if (id == _activeId) {
           _active?.add(LlmStarted(m['prompt'] as int, m['reused'] as int, m['ms'] as int));
         }
       case 'token':
-        if (m['id'] == _activeId) _active?.add(LlmToken(m['text'] as String));
+        if (id == _activeId) _active?.add(LlmToken(m['text'] as String));
       case 'done':
-        if (m['id'] == _activeId) {
+        if (id == _activeId) {
           final c = _active;
           _active = null;
           _activeId = -1;
-          c?.add(LlmDone(_stopFrom(m['reason'] as int), m['error'] as String, m['rc'] as int));
+          c?.add(LlmDone(_stopFrom(m['reason'] as int), m['error'] as String, m['rc'] as int,
+              _json(m['stats'] as String? ?? '')));
           c?.close();
         }
       case 'fatal':
         final err = LlmException(m['error'] as String);
-        final c = _loading;
-        _loading = null;
-        c?.completeError(err);
-        final p = _probe;
-        _probe = null;
-        p?.completeError(err);
+        for (final c in _pending.values) {
+          c.completeError(err);
+        }
+        _pending.clear();
         final a = _active;
         _active = null;
         a?.add(LlmDone(LlmStop.error, err.message, -1));
         a?.close();
+      default:
+        _pending.remove(id)?.complete(m);
     }
   }
 
@@ -225,13 +263,8 @@ class LlmEngine {
 
   /// Loads the llama.cpp CPU backends and describes them (devices, CPU features).
   Future<String> probe(String backendDir) async {
-    await _ensureStarted();
-    final existing = _probe;
-    if (existing != null) return existing.future;
-    final c = Completer<String>();
-    _probe = c;
-    _toWorker!.send({'cmd': 'probe', 'backendDir': backendDir});
-    return c.future;
+    final r = await _request({'cmd': 'probe', 'backendDir': backendDir});
+    return r['info'] as String;
   }
 
   /// Loads a model from an open file descriptor (or a path). Returns the model description.
@@ -243,28 +276,72 @@ class LlmEngine {
     required String backendDir,
   }) async {
     if (isGenerating) throw LlmException('Нельзя менять модель во время ответа');
-    if (_loading != null) throw LlmException('Модель уже загружается');
-    await _ensureStarted();
-    final c = Completer<String>();
-    _loading = c;
+    if (_loading) throw LlmException('Модель уже загружается');
+    _loading = true;
     _handle = 0;
     _info = '';
-    _toWorker!.send({
-      'cmd': 'load',
-      'fd': fd,
-      'path': path,
-      'ctx': contextSize,
-      'threads': threads,
-      'backendDir': backendDir,
-    });
-    return c.future;
+    try {
+      final r = await _request({
+        'cmd': 'load',
+        'fd': fd,
+        'path': path,
+        'ctx': contextSize,
+        'threads': threads,
+        'backendDir': backendDir,
+      });
+      if (r['type'] == 'loadError') throw LlmException(r['error'] as String);
+      _handle = r['handle'] as int;
+      _info = r['info'] as String;
+      return _info;
+    } finally {
+      _loading = false;
+    }
   }
 
   Future<void> unload() async {
     if (_toWorker == null || isGenerating) return;
-    _toWorker!.send({'cmd': 'unload'});
+    _abortNative(); // stop a running prefill
     _handle = 0;
     _info = '';
+    await _request({'cmd': 'unload'});
+  }
+
+  void setThreads(int threads) {
+    if (!isLoaded) return;
+    _toWorker?.send({'cmd': 'threads', 'threads': threads, 'id': ++_requestId});
+  }
+
+  /// Evaluates the system prompt and history ahead of the next question.
+  /// Returns the number of newly processed tokens (negative on error/abort).
+  Future<int> prefill(List<ChatMessage> messages) async {
+    if (!isLoaded) return 0;
+    _busy++;
+    try {
+      final r = await _request({
+        'cmd': 'prefill',
+        'roles': [for (final m in messages) m.role],
+        'contents': [for (final m in messages) m.content],
+      });
+      return r['n'] as int;
+    } finally {
+      _busy--;
+    }
+  }
+
+  /// Measures speed with the given number of threads (clears the cache).
+  Future<LlmBench> bench(int threads, {int prompt = 64, int gen = 24}) async {
+    if (!isLoaded) throw LlmException('Модель не загружена');
+    if (isGenerating) throw LlmException('Модель занята ответом');
+    _busy++;
+    try {
+      final r = await _request({'cmd': 'bench', 'threads': threads, 'prompt': prompt, 'gen': gen});
+      final j = _json(r['result'] as String);
+      if (j.isEmpty) throw LlmException('Замер не удался');
+      return LlmBench(threads, (j['pp'] as num).toDouble(), (j['tg'] as num).toDouble(),
+          (j['majflt'] as num?)?.toInt() ?? 0);
+    } finally {
+      _busy--;
+    }
   }
 
   /// Streams the reply to [messages]. Only one generation at a time.
@@ -296,7 +373,12 @@ class LlmEngine {
 
   /// Stops the current generation (prompt processing included) as soon as possible.
   void abort() {
-    if (_handle == 0 || !isGenerating) return;
+    if (!isGenerating) return;
+    _abortNative();
+  }
+
+  void _abortNative() {
+    if (_handle == 0) return;
     try {
       _local ??= _Bindings.open();
       _local!.abort(Pointer<Void>.fromAddress(_handle));
@@ -304,7 +386,7 @@ class LlmEngine {
   }
 
   void dispose() {
-    _toWorker?.send({'cmd': 'exit'});
+    _toWorker?.send({'cmd': 'exit', 'id': 0});
     _isolate?.kill(priority: Isolate.beforeNextEvent);
     _isolate = null;
     _fromWorker.close();
@@ -329,58 +411,99 @@ void _llmWorker(SendPort toMain) {
     }
   }
 
+  (Pointer<Pointer<Utf8>>, Pointer<Pointer<Utf8>>, int) toNative(Map m) {
+    final roles = (m['roles'] as List).cast<String>();
+    final contents = (m['contents'] as List).cast<String>();
+    final n = roles.length;
+    final rp = calloc<Pointer<Utf8>>(n);
+    final cp = calloc<Pointer<Utf8>>(n);
+    for (var i = 0; i < n; i++) {
+      rp[i] = roles[i].toNativeUtf8();
+      cp[i] = contents[i].toNativeUtf8();
+    }
+    return (rp, cp, n);
+  }
+
+  void freeNative(Pointer<Pointer<Utf8>> rp, Pointer<Pointer<Utf8>> cp, int n) {
+    for (var i = 0; i < n; i++) {
+      malloc.free(rp[i]);
+      malloc.free(cp[i]);
+    }
+    calloc.free(rp);
+    calloc.free(cp);
+  }
+
   rx.listen((dynamic msg) {
     final m = msg as Map;
+    final id = m['id'] as int;
     try {
       b ??= _Bindings.open();
     } catch (e) {
-      toMain.send({'type': 'fatal', 'error': 'Не удалось загрузить libllm_bridge.so: $e'});
+      toMain.send({'type': 'fatal', 'id': id, 'error': 'Не удалось загрузить libllm_bridge.so: $e'});
       return;
     }
     final lib = b!;
 
-    int ensureInit(String backendDir) {
+    void ensureInit(String backendDir) {
       final dir = backendDir.toNativeUtf8();
-      final devices = lib.init(dir);
+      lib.init(dir); // does the real work only once
       malloc.free(dir);
-      return devices; // llmb_init does the real work only once
     }
 
     switch (m['cmd']) {
       case 'probe':
         ensureInit(m['backendDir'] as String);
-        toMain.send({'type': 'probe', 'info': _str(lib.systemInfo())});
+        toMain.send({'type': 'probe', 'id': id, 'info': _str(lib.systemInfo())});
 
       case 'load':
         freeModel();
         ensureInit(m['backendDir'] as String); // llmb_load reports a missing backend itself
         final path = (m['path'] as String).toNativeUtf8();
-        handle = lib.load(path, m['fd'] as int, m['ctx'] as int, m['threads'] as int);
+        final threads = m['threads'] as int;
+        handle = lib.load(path, m['fd'] as int, m['ctx'] as int, threads, threads);
         malloc.free(path);
         if (handle == nullptr) {
-          toMain.send({'type': 'loadError', 'error': _str(lib.lastError())});
+          toMain.send({'type': 'loadError', 'id': id, 'error': _str(lib.lastError())});
         } else {
-          toMain.send({'type': 'loaded', 'handle': handle.address, 'info': _str(lib.modelInfo(handle))});
+          toMain.send({'type': 'loaded', 'id': id, 'handle': handle.address, 'info': _str(lib.modelInfo(handle))});
         }
 
       case 'unload':
         freeModel();
+        toMain.send({'type': 'unloaded', 'id': id});
+
+      case 'threads':
+        if (handle != nullptr) {
+          final t = m['threads'] as int;
+          lib.setThreads(handle, t, t);
+        }
+
+      case 'prefill':
+        if (handle == nullptr) {
+          toMain.send({'type': 'prefilled', 'id': id, 'n': 0});
+          return;
+        }
+        final (rp, cp, n) = toNative(m);
+        final r = lib.prefill(handle, rp, cp, n, false);
+        freeNative(rp, cp, n);
+        toMain.send({'type': 'prefilled', 'id': id, 'n': r});
+
+      case 'bench':
+        var result = '';
+        if (handle != nullptr) {
+          final t = m['threads'] as int;
+          lib.setThreads(handle, t, t);
+          lib.bench(handle, 8, 2); // warm-up
+          result = _str(lib.bench(handle, m['prompt'] as int, m['gen'] as int));
+        }
+        toMain.send({'type': 'bench', 'id': id, 'result': result});
 
       case 'generate':
-        final id = m['id'] as int;
         if (handle == nullptr) {
           toMain.send({'type': 'done', 'id': id, 'rc': -1, 'reason': 5, 'error': 'Модель не загружена'});
           return;
         }
-        final roles = (m['roles'] as List).cast<String>();
-        final contents = (m['contents'] as List).cast<String>();
-        final n = roles.length;
-        final rp = calloc<Pointer<Utf8>>(n);
-        final cp = calloc<Pointer<Utf8>>(n);
-        for (var i = 0; i < n; i++) {
-          rp[i] = roles[i].toNativeUtf8();
-          cp[i] = contents[i].toNativeUtf8();
-        }
+        final (rp, cp, n) = toNative(m);
         final sw = Stopwatch()..start();
         final rc = lib.start(
           handle,
@@ -392,12 +515,7 @@ void _llmWorker(SendPort toMain) {
           m['maxTokens'] as int,
           m['thinking'] as bool,
         );
-        for (var i = 0; i < n; i++) {
-          malloc.free(rp[i]);
-          malloc.free(cp[i]);
-        }
-        calloc.free(rp);
-        calloc.free(cp);
+        freeNative(rp, cp, n);
 
         if (rc != 0) {
           toMain.send({
@@ -406,14 +524,16 @@ void _llmWorker(SendPort toMain) {
             'rc': rc,
             'reason': lib.stopReason(handle),
             'error': _str(lib.lastError()),
+            'stats': _str(lib.stats(handle)),
           });
           return;
         }
+        final s = _json(_str(lib.stats(handle)));
         toMain.send({
           'type': 'started',
           'id': id,
-          'prompt': lib.promptTokens(handle),
-          'reused': lib.reusedTokens(handle),
+          'prompt': (s['prompt'] as num?)?.toInt() ?? 0,
+          'reused': (s['reused'] as num?)?.toInt() ?? 0,
           'ms': sw.elapsedMilliseconds,
         });
         // Synchronous loop: abort comes from the main isolate through llmb_abort().
@@ -430,6 +550,7 @@ void _llmWorker(SendPort toMain) {
           'rc': 0,
           'reason': reason,
           'error': reason == 5 ? _str(lib.lastError()) : '',
+          'stats': _str(lib.stats(handle)),
         });
 
       case 'exit':

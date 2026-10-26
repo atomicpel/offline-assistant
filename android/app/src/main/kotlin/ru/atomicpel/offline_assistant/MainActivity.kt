@@ -211,6 +211,28 @@ class MainActivity : FlutterActivity() {
                     main.post { result.success(info) }
                 }
             }
+            "copyModel" -> {
+                val uri = Uri.parse(call.argument<String>("uri")!!)
+                val name = call.argument<String>("name") ?: "model.gguf"
+                io.execute {
+                    try {
+                        val path = copyModel(uri, name)
+                        main.post { result.success(path) }
+                    } catch (e: Exception) {
+                        main.post { result.error("copy", e.message ?: e.toString(), null) }
+                    }
+                }
+            }
+            "cancelCopy" -> {
+                copyCancelled = true
+                result.success(null)
+            }
+            "deleteFile" -> {
+                val f = java.io.File(call.argument<String>("path")!!)
+                // only files inside the app's own folder
+                val ok = f.canonicalPath.startsWith(filesDir.canonicalPath + "/") && f.delete()
+                result.success(ok)
+            }
             "openModelFd" -> {
                 val uri = call.argument<String>("uri")!!
                 io.execute {
@@ -303,6 +325,7 @@ class MainActivity : FlutterActivity() {
             "totalRamMb" to (mem.totalMem / (1024 * 1024)),
             "availRamMb" to (mem.availMem / (1024 * 1024)),
             "cpus" to Runtime.getRuntime().availableProcessors(),
+            "freeStorageMb" to (android.os.StatFs(filesDir.path).availableBytes / (1024 * 1024)),
         )
     }
 
@@ -342,6 +365,66 @@ class MainActivity : FlutterActivity() {
             }
             main.post { result.success(info) }
         }
+    }
+
+    @Volatile
+    private var copyCancelled = false
+
+    /**
+     * Copies the model into the app's private storage: reading it from there is
+     * many times faster than through the shared-storage (Download) layer.
+     */
+    private fun copyModel(uri: Uri, name: String): String {
+        copyCancelled = false
+        val dir = java.io.File(filesDir, "llm").apply { mkdirs() }
+        val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "model.gguf" }
+        val target = java.io.File(dir, safeName)
+        val part = java.io.File(dir, "$safeName.part")
+
+        val size = (fileInfo(uri)["size"] as? Long) ?: -1L
+        val free = android.os.StatFs(dir.path).availableBytes
+        if (size > 0 && free < size + 512L * 1024 * 1024) {
+            throw IllegalStateException(
+                "Мало места: нужно %.1f ГБ, свободно %.1f ГБ".format(size / 1e9, free / 1e9)
+            )
+        }
+        // Remove older copies: only one model is kept.
+        dir.listFiles()?.forEach { if (it.name != safeName) it.delete() }
+        if (target.exists() && size > 0 && target.length() == size) return target.absolutePath
+
+        val pfd = contentResolver.openFileDescriptor(uri, "r") ?: throw IllegalStateException("Файл недоступен")
+        pfd.use {
+            java.io.FileInputStream(it.fileDescriptor).use { input ->
+                java.io.FileOutputStream(part).use { output ->
+                    val buffer = ByteArray(4 shl 20)
+                    var done = 0L
+                    var last = 0L
+                    while (true) {
+                        if (copyCancelled) {
+                            output.close()
+                            part.delete()
+                            throw IllegalStateException("Копирование отменено")
+                        }
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        output.write(buffer, 0, n)
+                        done += n
+                        if (done - last >= (64 shl 20)) {
+                            last = done
+                            emit(mapOf("type" to "copy", "done" to done, "total" to size))
+                        }
+                    }
+                    output.fd.sync()
+                }
+            }
+        }
+        if (size > 0 && part.length() != size) {
+            part.delete()
+            throw IllegalStateException("Файл скопировался не полностью")
+        }
+        if (!part.renameTo(target)) throw IllegalStateException("Не удалось сохранить копию")
+        emit(mapOf("type" to "copy", "done" to target.length(), "total" to target.length()))
+        return target.absolutePath
     }
 
     private fun fileInfo(uri: Uri): Map<String, Any?> {
