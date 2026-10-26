@@ -40,6 +40,7 @@ class AppSettings {
   String? draftPath;
   String? draftName;
   bool useDraft = true;
+  bool autoCopyModel = true;
   int draftTokens = 2;
 
   int lastSeenBuild = 0; // for the "what's new" window
@@ -86,6 +87,7 @@ class AppSettings {
         'draftPath': draftPath,
         'draftName': draftName,
         'useDraft': useDraft,
+        'autoCopyModel': autoCopyModel,
         'draftTokens': draftTokens,
         'lastSeenBuild': lastSeenBuild,
         'voice': voice,
@@ -120,6 +122,7 @@ class AppSettings {
     draftPath = get<String>('draftPath');
     draftName = get<String>('draftName');
     useDraft = get<bool>('useDraft') ?? useDraft;
+    autoCopyModel = get<bool>('autoCopyModel') ?? autoCopyModel;
     draftTokens = get<int>('draftTokens') ?? draftTokens;
     lastSeenBuild = get<int>('lastSeenBuild') ?? lastSeenBuild;
     voice = get<String>('voice') ?? voice;

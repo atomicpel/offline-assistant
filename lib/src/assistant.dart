@@ -438,6 +438,10 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     final sw = Stopwatch()..start();
     try {
+      // Reading the model through shared storage (Download) is slow, and after
+      // the system drops the cached pages every answer re-reads gigabytes
+      // through it. Copy it into the app's own storage once.
+      if (!modelCopied && settings.autoCopyModel) await _copyModelFile();
       final local = modelCopied ? settings.modelLocalPath! : null;
       final fd = local == null ? await native.openModelFd(uri) : -1;
       final info = await llm.load(
@@ -475,6 +479,8 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
         assetProgress = total > 0 ? ((e['done'] as int?) ?? 0) / total : null;
         notifyListeners();
       case 'copy':
+        // The helper model is copied with its own indicator (draftLoading).
+        if (e['folder'] == 'draft' || copyProgress == null) return;
         final total = (e['total'] as int?) ?? 0;
         copyProgress = total > 0 ? ((e['done'] as int?) ?? 0) / total : null;
         notifyListeners();
@@ -977,9 +983,19 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Copies the selected model into the app's private storage (loads much faster).
   Future<void> copyModelToApp() async {
+    if (settings.modelUri == null || copyProgress != null) return;
+    settings.autoCopyModel = true;
+    await settings.save();
+    await loadModel();
+  }
+
+  /// Copies the selected model file into the app's storage. Returns false
+  /// (and keeps using the original file) if it could not be copied.
+  Future<bool> _copyModelFile() async {
     final uri = settings.modelUri;
-    if (uri == null || copyProgress != null) return;
+    if (uri == null) return false;
     copyProgress = 0;
+    if (state == AssistantState.idle) status = 'Копирую модель в память приложения (один раз)…';
     notifyListeners();
     try {
       final sw = Stopwatch()..start();
@@ -987,14 +1003,18 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
       settings.modelLocalPath = path;
       await settings.save();
       logMsg('Модель скопирована в память приложения за ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(0)} с');
-      copyProgress = null;
-      notifyListeners();
-      await loadModel();
+      return true;
     } catch (e) {
-      llmError = 'Копирование: ${_message(e)}';
-      logMsg(llmError!);
+      final msg = _message(e);
+      logMsg('Копирование модели: $msg — работаю с исходным файлом');
+      if (msg.contains('отменено')) {
+        settings.autoCopyModel = false;
+        await settings.save();
+      }
+      return false;
     } finally {
       copyProgress = null;
+      if (state == AssistantState.idle) status = 'Загружаю модель…';
       notifyListeners();
     }
   }
@@ -1004,7 +1024,9 @@ class Assistant extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> deleteModelCopy() async {
     final p = settings.modelLocalPath;
     if (p == null) return;
-    settings.modelLocalPath = null;
+    settings
+      ..modelLocalPath = null
+      ..autoCopyModel = false;
     await settings.save();
     await native.deleteFile(p);
     logMsg('Копия модели удалена');

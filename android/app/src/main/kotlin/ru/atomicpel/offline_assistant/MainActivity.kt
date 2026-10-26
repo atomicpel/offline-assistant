@@ -422,7 +422,7 @@ class MainActivity : FlutterActivity() {
                         done += n
                         if (done - last >= (64 shl 20)) {
                             last = done
-                            emit(mapOf("type" to "copy", "done" to done, "total" to size))
+                            emit(mapOf("type" to "copy", "folder" to folder, "done" to done, "total" to size))
                         }
                     }
                     output.fd.sync()
@@ -434,7 +434,7 @@ class MainActivity : FlutterActivity() {
             throw IllegalStateException("Файл скопировался не полностью")
         }
         if (!part.renameTo(target)) throw IllegalStateException("Не удалось сохранить копию")
-        emit(mapOf("type" to "copy", "done" to target.length(), "total" to target.length()))
+        emit(mapOf("type" to "copy", "folder" to folder, "done" to target.length(), "total" to target.length()))
         return target.absolutePath
     }
 
