@@ -31,11 +31,20 @@ print(c[0] if c else "")' "$re") || return 1
 fetch google/gemma-4-E2B-it-qat-q4_0-gguf '\.gguf$' "$MODELS/gemma4-e2b-qat-q4_0.gguf"
 fetch bartowski/google_gemma-4-E2B-it-GGUF 'Q4_K_M\.gguf$' "$MODELS/gemma4-e2b-q4_k_m.gguf"
 fetch srmiles/gemma-4-E2B-it-assistant-GGUF '\.gguf$' "$MODELS/draft.gguf"
+# Q8_0 copy of the draft (BF16 is heavy for a CPU)
+cmake -S "$LLAMA" -B "$ROOT/build-q" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_TESTS=OFF \
+  -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_OPENSSL=OFF "$@" > /dev/null 2>&1 \
+  && cmake --build "$ROOT/build-q" --target llama-quantize -j "$(nproc)" > /dev/null 2>&1 \
+  && "$(find "$ROOT/build-q" -name llama-quantize -type f | head -1)" "$MODELS/draft.gguf" "$MODELS/draft-q8.gguf" Q8_0 > /dev/null 2>&1
 ls -la "$MODELS"
 
-for m in "$MODELS"/gemma4-*.gguf; do
-  echo; echo "######## $(basename "$m" .gguf) + draft"
-  DRAFT="$MODELS/draft.gguf" BACKEND_DIR="$V" timeout 1800 "$ROOT/build-spec/bench_bridge" "$m" 2 0 2>&1 \
-    | grep -v -E '^load:|^llama_kv|^print_info|^llama_model_loader'
+m="$MODELS/gemma4-e2b-qat-q4_0.gguf"
+for d in draft draft-q8; do
+  for t in 0.6 0; do
+    [ -s "$MODELS/$d.gguf" ] || continue
+    echo; echo "######## qat-q4_0 + $d, temperature $t"
+    TEMP=$t DRAFT="$MODELS/$d.gguf" BACKEND_DIR="$V" timeout 1800 "$ROOT/build-spec/bench_bridge" "$m" 2 0 2>/dev/null \
+      | grep -E '^==|first visible|answer:' | grep -v 'speed (pp\|cold question'
+  done
 done
 echo "== done spec"

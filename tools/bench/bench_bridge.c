@@ -49,7 +49,8 @@ static const char * SYSTEM =
 
 static void ask(void * h, const char ** roles, const char ** contents, int n, char * answer, size_t cap) {
     double t0 = now_ms();
-    int rc = llmb_start(h, roles, contents, n, 0.6f, 0.95f, 300, false);
+    const char * te = getenv("TEMP");
+    int rc = llmb_start(h, roles, contents, n, te ? (float) atof(te) : 0.6f, 0.95f, 300, false);
     if (rc != 0) {
         printf("  start rc=%d err=%s\n", rc, llmb_last_error());
         answer[0] = 0;
